@@ -1,14 +1,12 @@
-# MCP Client 使用说明
+# MCP Client 使用指南
 
-## 1. 用途和前提
+`tavi mcp` 可以发现和调用本地 stdio 或远程 Streamable HTTP Server 的工具。使用本地 Server 前，先准备它要求的 Node、Python、Java 等运行环境。Tavi 使用已有的 Server。安装 Tavi 的步骤见[安装指南](installation.md)。
 
-`tavi mcp` 是 MCP 客户端。agent 或用户可以通过命令行发现工具、查看参数 Schema，再调用本地或远程 MCP Server。tavi 本身不对外提供 MCP Server，也不内置模型。
+## 快速接入
 
-构建需要 Go 1.25 或更高版本。运行编译好的 tavi 不需要安装 Go；本地 Server 所需的 Node、Python、Java 或其他运行环境应已安装，tavi 不会下载 Server 或运行环境。远程 HTTP Server 不要求 JDK/Maven。
+在项目目录创建 `.tavi/configs/config.mcp.json`。按已有 Server 的传输方式选择其中一个示例，替换程序、脚本路径、URL 和认证值。
 
-## 2. 最短使用路径
-
-在项目目录创建 `.tavi/configs/config.mcp.json`，填入已有的 Server。
+### 本地 stdio
 
 ```json
 {
@@ -17,7 +15,16 @@
       "command": "node",
       "args": ["./server.js"],
       "cwd": "."
-    },
+    }
+  }
+}
+```
+
+### 远程 Streamable HTTP
+
+```json
+{
+  "mcpServers": {
     "remote": {
       "url": "https://example.com/mcp",
       "headers": {"Authorization": "Bearer ${MCP_TOKEN}"}
@@ -26,19 +33,23 @@
 }
 ```
 
-示例程序、地址和凭据是占位内容，需要替换成实际 Server。可只保留其中一个 Server。
+在当前终端设置 `MCP_TOKEN`。若实际 Server 无需该认证头，可省略 `headers`。
 
-```bash
+### 发现并调用工具
+
+以下使用 Server 名 `local`。使用远程示例时改为 `remote`。从列表中选择实际工具名替换 `tool_name`，根据 Schema 把参数对象写入 `request.json`。无参数的工具可以使用 `{}`。
+
+```text
 tavi mcp info local
-tavi mcp info local <tool>
-tavi mcp call local <tool> '{"key":"value"}'
+tavi mcp info local tool_name
+tavi mcp call local tool_name --args-file request.json
 ```
 
-第一次调用自动创建后台 worker 并连接 Server，后续调用复用。没有在途请求且空闲 60 秒后自动关闭。无需先执行 `start`；也可用 `tavi mcp start local` 提前建立连接。
+默认在首次连接时自动创建后台 worker，后续命令可以复用连接。没有在途请求且空闲 60 秒后自动关闭。
 
-## 3. 配置查找
+## 配置文件
 
-按顺序选择一份 JSON 文件：
+按以下顺序查找并使用第一份符合条件的 JSON 文件。
 
 1. `tavi mcp --config <path> ...`（简写 `-c`）
 2. `TAVI_MCP_CONFIG` 环境变量
@@ -51,17 +62,15 @@ tavi mcp call local <tool> '{"key":"value"}'
 
 `tavi config mcp` 显示选中的配置文件和各 Server 声明的传输方式。`tavi config mcp <server> --config <path>` 可指定配置文件并验证一个 Server；省略 `--config` 时沿用上面的自动查找顺序。查询在本地完成，显示空闲超时及可展示的工作目录。环境变量值、HTTP 请求头、URL 和启动参数省略。
 
-### 本地 stdio Server
+### stdio 字段
 
 支持 `command`、`args`、`env`、`cwd`。command 和 args 分开配置，不把完整 shell 命令放入 command。env 覆盖继承的环境；`${NAME}` 在读取选中 Server 时展开，未设置的变量报错。
 
 新项目配置中的相对 `cwd` 以配置所属的项目或模块目录为基准。旧文件、用户文件和其他显式文件中的相对 `cwd` 仍以文件所在目录为基准。省略 `cwd` 时使用调用目录。Server 按有效工作目录解释参数中的相对路径。裸 `command` 按 Server 的 `PATH` 查找。
 
-迁移时将 `mcp_servers.json` 复制到同一作用域的新路径并保留原件。用户级文件如有相对 `cwd`，需按新文件所在的 `configs/` 目录调整。
-
 Windows 支持常见 `.cmd` / `.bat` 启动器，但参数或脚本路径包含双引号、百分号或换行时会拒绝启动，因为 cmd 无法透明传递这些值。此时直接配置 `node.exe` / `python.exe` 和脚本参数。
 
-### 远程 Streamable HTTP Server
+### Streamable HTTP 字段
 
 支持 `url` 和 `headers`；不接受本地的 args/env/cwd。URL 仅接受 http/https，不接受 userinfo 或片段。不会自动跟随 HTTP 重定向。支持静态认证头和环境引用；不提供交互式 OAuth 登录。
 
@@ -82,7 +91,11 @@ Windows 支持常见 `.cmd` / `.bat` 启动器，但参数或脚本路径包含�
 
 匹配区分大小写，仅支持 `*`、`?` 和普通字符。disabledTools 优先；规则同时用于列表、Schema 查询和真实调用。空的 allowedTools 表示未限制。
 
-## 4. 命令
+### 迁移旧版 MCP 配置
+
+迁移时将 `mcp_servers.json` 复制到同一作用域的新路径并保留原件。用户级文件如有相对 `cwd`，需按新文件所在的 `configs/` 目录调整。
+
+## 命令与选项
 
 | 命令 | 行为 |
 | --- | --- |
@@ -114,6 +127,8 @@ Windows 支持常见 `.cmd` / `.bat` 启动器，但参数或脚本路径包含�
 | `restart --drain-timeout` | `30s` | 等待在途请求完成的最长时间，必须大于 0 |
 | `restart --cancel-active` | 关闭 | 取消在途请求后重建连接 |
 
+## 参数、输出与退出码
+
 ### 参数输入
 
 ```powershell
@@ -133,7 +148,7 @@ cat request.json | tavi mcp call local tool_name
 
 call 的 stdout 是完整 MCP 结果，保留 content、structuredContent、isError 和非文本数据。info/grep 默认简洁文本，--json 返回稳定的分组结构。日志和诊断走 stderr，不能作为协议结果解析。
 
-面向人的 worker 状态和错误提示支持中英文，使用 `TAVI_LANG=zh-CN` 或 `TAVI_LANG=en` 切换；完整选择规则见 [显示语言](tavi-usage-guide.md#25-显示语言)。JSON 结果、JSON 诊断、错误码以及 Server 返回的内容与工具定义不翻译。`TAVI_LANG` 不自动继承到 stdio Server，也不影响 worker 身份；显式配置的 Server env/header 引用仍按配置生效。
+面向人的 worker 状态和错误提示支持中英文，使用 `TAVI_LANG=zh-CN` 或 `TAVI_LANG=en` 切换；完整选择规则见 [显示语言](configuration.md#显示语言)。JSON 结果、JSON 诊断、错误码以及 Server 返回的内容与工具定义不翻译。`TAVI_LANG` 不自动继承到 stdio Server，也不影响 worker 身份；显式配置的 Server env/header 引用仍按配置生效。
 
 | 退出码 | 含义 |
 | --- | --- |
@@ -147,7 +162,7 @@ call 的 stdout 是完整 MCP 结果，保留 content、structuredContent、isEr
 
 全量发现即使部分失败也保留成功结果；JSON 输出的 errors 列表记录每个失败 Server，退出码为 3。
 
-## 5. 连接生命周期
+## 管理连接
 
 ### 查看和选择实例
 
@@ -204,7 +219,9 @@ stdio 回收关闭输入流、等待退出，必要时清理自有进程树；HT
 
 工具调用发出后不会自动重放。遇到响应丢失返回 CALL_OUTCOME_UNKNOWN；超时和取消也可能已在远端产生效果，不能据此认定工具没有执行。Server 退出时 worker 回收，之后的新请求可建立新连接。
 
-## 6. 当前边界与排查
+## 故障排查与支持边界
+
+连接前可以用 `tavi config mcp <server>` 核对选中的配置文件、传输方式和空闲超时。
 
 - 支持 stdio 和 Streamable HTTP，以及 SDK 支持的对应新旧协议版本；不提供已弃用的独立 HTTP+SSE 传输。
 - 不内置交互式 OAuth、模型 sampling、resources/prompts 命令。需要额外交互的工具返回 INPUT_REQUIRED。
@@ -212,4 +229,4 @@ stdio 回收关闭输入流、等待退出，必要时清理自有进程树；HT
 - WORKER_UNAVAILABLE 表示已有进程无法确认健康；不会按一个陈旧 PID 盲目终止进程或自动重放调用。
 - 管理范围限于本机当前 runtime 目录内由 tavi 建立的 worker；跨项目须显式选择。停止 HTTP 连接不停止远程 Server，也不停止此前通过 IDE 工具启动的业务应用。
 
-自动化验证和实现边界见 [MCP Client 技术设计](designs/mcp-client-design.md)。
+自动化验证和实现边界见 [MCP Client 技术设计](../designs/mcp-client-design.md)。

@@ -33,7 +33,7 @@ MCP 不使用 Maven 的配置解析或 `Prepare -> exec.Cmd` 执行接口，也�
 
 ## 2. 配置契约
 
-文件格式、选择优先级、cwd 与输入规则集中维护在 [使用说明](../mcp-usage-guide.md#3-配置查找)。选择一份文件，不隐式合并；只在访问目标 Server 时展开其配置。Maven 的 TOML 配置不承载 MCP 字段。
+文件格式、选择优先级、cwd 与输入规则集中维护在 [使用说明](../guides/mcp.md#配置文件)。选择一份文件，不隐式合并；只在访问目标 Server 时展开其配置。Maven 的 TOML 配置不承载 MCP 字段。
 
 worker 身份摘要包括项目、配置文件、Server、有效 cwd、展开后的连接配置、继承及覆盖的环境，以及当前可执行文件版本信息。状态文件不包含展开后的认证信息；worker bootstrap 经继承 stdin 传递，不进入 argv。
 
@@ -45,7 +45,7 @@ worker 身份摘要包括项目、配置文件、Server、有效 cwd、展开后
 
 worker 只在没有在途请求时判断空闲期限；ping/status 不延长服务保活。CLI 结束不关闭共享连接，--no-daemon 则关闭自己创建的连接。显式 stop 取消请求并等待清理，远程服务进程不受控制。
 
-管理 API 分为只读 Inspect 和 Start/Stop/Restart。选择器默认受项目限制，显式 AllProjects 才跨项目；ConfigPath 可进一步过滤，ID 只匹配该次生命周期。无响应且进程存活时保留元数据并返回失败，不按 PID 强杀或创建替代。Stop 逐实例返回操作结果，只有确认原实例清理完成才报告成功。损坏元数据通过聚合错误报告，其他有效实例可继续处理。命令契约集中维护于 [连接生命周期](../mcp-usage-guide.md#5-连接生命周期)。
+管理 API 分为只读 Inspect 和 Start/Stop/Restart。选择器默认受项目限制，显式 AllProjects 才跨项目；ConfigPath 可进一步过滤，ID 只匹配该次生命周期。无响应且进程存活时保留元数据并返回失败，不按 PID 强杀或创建替代。Stop 逐实例返回操作结果，只有确认原实例清理完成才报告成功。损坏元数据通过聚合错误报告，其他有效实例可继续处理。命令契约集中维护于 [管理连接](../guides/mcp.md#管理连接)。
 
 等待式重启通过认证的 drain IPC 暂停业务请求接收；已有请求继续执行，空闲回收在等待期间暂停。在途计数归零后提交 retiring 并关闭；drain 超时恢复接收并报告 WORKER_BUSY，CLI 断开在提交关闭前也会撤销 draining。强制重启通过 stop 显式取消请求。控制操作不更新业务活动时间，不自动重放任何工具调用。旧协议 worker 不理解 drain 时失败退出，允许显式 stop 后 start。
 

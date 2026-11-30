@@ -1,23 +1,17 @@
-## 变更类型（PR 标题前缀）
-
-> 标题请使用 conventional commit 格式：`type: 描述`。合并后会自动触发 release-please 发版。
-> `feat:` 和 `fix:` 会触发自动发版，其他类型仅在 CHANGELOG 中记录。
-
-- [ ] `feat:` 新功能（触发发版，minor bump）
-- [ ] `fix:` Bug 修复（触发发版，patch bump）
-- [ ] `feat!:` / `fix!:` 破坏性变更（触发发版，major bump）
-- [ ] `docs:` 文档
-- [ ] `refactor:` 重构
-- [ ] `test:` 测试
-- [ ] `chore:` 工程配置
-
 ## 变更说明
 
-<!-- 简要描述本次变更做了什么、为什么这样做 -->
+<!-- 说明改动、原因和受影响的使用场景。 -->
 
-## 测试计划
+## 兼容性与文档
 
-<!-- 描述如何验证本次变更：手动测试步骤 / 自动化测试覆盖情况 -->
+<!-- 如有命令、配置或输出变化，说明升级影响并链接更新的文档。 -->
 
-- [ ] `go test ./...` 通过
-- [ ] 手动验证：
+## 验证结果
+
+<!-- 记录已执行的自动化测试、手动验证、平台和结果。 -->
+
+## PR 标题提示
+
+使用 Conventional Commits 格式，例如 `feat: 添加新功能`、`fix: 修复配置解析`、`docs: 更新使用指南`。破坏性变更可使用 `feat!: ...` 或 `fix!: ...`。
+
+推送到 `main` 会触发 [Release Please 工作流](workflows/release-please.yml)。[二进制发布工作流](workflows/release.yml) 按标签推送、GitHub Release 发布或手动运行触发。
