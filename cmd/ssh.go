@@ -3,6 +3,7 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -12,8 +13,10 @@ import (
 
 func newSSHCommand() *cobra.Command {
 	var configPath string
+	var jsonMode bool
 	root := &cobra.Command{Use: "ssh", Short: "Manage SSH connection sessions"}
 	root.PersistentFlags().StringVar(&configPath, "config", "", "SSH TOML configuration")
+	root.PersistentFlags().BoolVar(&jsonMode, "json", false, "Output structured JSON")
 	load := func() (*sshclient.Config, error) {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -43,6 +46,10 @@ func newSSHCommand() *cobra.Command {
 		return sshclient.NewRuntimeManager(cfg, sshclient.NewCredentialBroker(sshclient.SystemKeychain{}, 0), os.Getenv("TAVI_SSH_RUNTIME_DIR"), "")
 	}
 	output := func(cmd *cobra.Command, value any) error {
+		if !jsonMode {
+			_, err := fmt.Fprintln(cmd.OutOrStdout(), value)
+			return err
+		}
 		data, err := json.Marshal(value)
 		if err == nil {
 			_, err = fmt.Fprintln(cmd.OutOrStdout(), string(data))
@@ -162,9 +169,15 @@ func newSSHCommand() *cobra.Command {
 			case "start":
 				state, err = m.Start(cmd.Context(), args[0])
 			case "connect":
-				state, err = m.Connect(cmd.Context(), args[0])
+				state, err = m.Start(cmd.Context(), args[0])
+				if err == nil {
+					err = m.AttachStream(cmd.Context(), state.ID, stdioStream{Reader: cmd.InOrStdin(), Writer: cmd.OutOrStdout()}, 80, 24)
+				}
 			case "attach":
-				state, err = m.Attach(cmd.Context(), args[0])
+				state, err = m.AttachState(cmd.Context(), args[0])
+				if err == nil {
+					err = m.AttachStream(cmd.Context(), state.ID, stdioStream{Reader: cmd.InOrStdin(), Writer: cmd.OutOrStdout()}, 80, 24)
+				}
 			case "detach":
 				state, err = m.Detach(cmd.Context(), args[0])
 			case "restart":
@@ -199,7 +212,18 @@ func newSSHCommand() *cobra.Command {
 	authCmd.AddCommand(&cobra.Command{Use: "status", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		return output(cmd, map[string]any{"running": true, "credentials": broker.Status()})
 	}})
-	authCmd.AddCommand(&cobra.Command{Use: "unlock", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error { return output(cmd, map[string]any{"unlocked": true}) }})
+	var unlockProfile string
+	authUnlock := &cobra.Command{Use: "unlock", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		if unlockProfile == "" {
+			return &sshclient.Error{Code: sshclient.CodeCredentialRequired, Message: "--profile is required", Exit: 2}
+		}
+		if _, err := broker.Use(unlockProfile); err != nil {
+			return err
+		}
+		return output(cmd, map[string]any{"unlocked": true, "profile": unlockProfile})
+	}}
+	authUnlock.Flags().StringVar(&unlockProfile, "profile", "", "profile to unlock")
+	authCmd.AddCommand(authUnlock)
 	authCmd.AddCommand(&cobra.Command{Use: "lock", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		broker.Lock()
 		return output(cmd, map[string]any{"locked": true})
@@ -217,3 +241,10 @@ func newSSHCommand() *cobra.Command {
 	root.AddCommand(authCmd)
 	return root
 }
+
+type stdioStream struct {
+	io.Reader
+	io.Writer
+}
+
+func (stdioStream) Close() error { return nil }

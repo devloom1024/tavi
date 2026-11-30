@@ -37,6 +37,9 @@ type Shell interface {
 type InteractiveConnection interface {
 	OpenShell(context.Context, uint32, uint32) (Shell, error)
 }
+type ForwardingConnection interface {
+	StartForward(context.Context, Forwarding) (io.Closer, error)
+}
 
 func (c NativeConnector) Connect(ctx context.Context, p Profile, credential Credential) (Connection, error) {
 	if p.Port == 0 {
@@ -222,3 +225,53 @@ func (s *nativeShell) Resize(cols, rows uint32) error {
 }
 func (s *nativeShell) Wait() error       { return s.session.Wait() }
 func (s *nativeShell) Stderr() io.Reader { return s.stderr }
+
+type nativeForward struct {
+	listener net.Listener
+	done     chan struct{}
+}
+
+func (c *nativeConnection) StartForward(ctx context.Context, f Forwarding) (io.Closer, error) {
+	if f.Kind != "local" && f.Kind != "dynamic" {
+		return nil, sshError(CodeConnectFailed, "remote forwarding requires a configured remote listener", 3, nil)
+	}
+	listener, err := net.Listen("tcp", f.Listen)
+	if err != nil {
+		return nil, sshError(CodeConnectFailed, "cannot listen for SSH forwarding", 3, err)
+	}
+	forward := &nativeForward{listener: listener, done: make(chan struct{})}
+	go func() {
+		for {
+			client, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer client.Close()
+				remote, err := c.client.Dial("tcp", f.Target)
+				if err != nil {
+					return
+				}
+				defer remote.Close()
+				go io.Copy(remote, client)
+				io.Copy(client, remote)
+			}()
+		}
+	}()
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = forward.Close()
+		case <-forward.done:
+		}
+	}()
+	return forward, nil
+}
+func (f *nativeForward) Close() error {
+	select {
+	case <-f.done:
+	default:
+		close(f.done)
+	}
+	return f.listener.Close()
+}

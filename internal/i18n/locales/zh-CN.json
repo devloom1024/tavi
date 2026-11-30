@@ -77,6 +77,7 @@
   "remote user": "远程用户",
   "authentication method": "认证方式",
   "group name": "分组名称",
+  "profile to unlock": "要解锁的连接配置",
   "MCP JSON configuration path": "MCP JSON 配置路径",
   "Output structured JSON": "输出结构化 JSON",
   "Use a fresh connection and close it afterwards": "使用独立连接，结束后关闭",
