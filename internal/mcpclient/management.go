@@ -31,13 +31,30 @@ func operationError(err error) *Error {
 	return failure("WORKER_MANAGEMENT", "worker operation failed", 3)
 }
 
+func selectorPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		return resolved
+	}
+	if os.IsNotExist(err) {
+		// A deleted config can still identify an existing worker.
+		parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+		if err == nil {
+			return filepath.Join(parent, filepath.Base(path))
+		}
+	}
+	return path
+}
+
 func (p Provider) selected(q Selector) ([]State, error) {
 	if !q.AllProjects && q.Project == "" {
 		return nil, failure("INVALID_SELECTOR", "project is required unless all-projects is explicit", 2)
 	}
-	if canonical, e := filepath.EvalSymlinks(q.Project); e == nil {
-		q.Project = canonical
-	}
+	q.Project = selectorPath(q.Project)
+	q.ConfigPath = selectorPath(q.ConfigPath)
 	out := []State{}
 	paths, e := filepath.Glob(filepath.Join(p.Runtime, "*.json"))
 	if e != nil {
@@ -52,7 +69,13 @@ func (p Provider) selected(q Selector) ([]State, error) {
 			}
 			continue
 		}
-		if (!q.AllProjects && s.Project != q.Project) || (q.Name != "" && q.Name != s.Name) || (q.ID != "" && q.ID != s.ID) || (q.ConfigPath != "" && q.ConfigPath != s.ConfigPath) {
+		if (q.Name != "" && q.Name != s.Name) || (q.ID != "" && q.ID != s.ID) {
+			continue
+		}
+		if !q.AllProjects && s.Project != q.Project && selectorPath(s.Project) != q.Project {
+			continue
+		}
+		if q.ConfigPath != "" && s.ConfigPath != q.ConfigPath && selectorPath(s.ConfigPath) != q.ConfigPath {
 			continue
 		}
 		out = append(out, s)

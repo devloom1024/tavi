@@ -52,9 +52,6 @@ func addManagement(root *cobra.Command, o *options) {
 				if err != nil {
 					return err
 				}
-				if canonical, e := filepath.EvalSymlinks(q.ConfigPath); e == nil {
-					q.ConfigPath = canonical
-				}
 			}
 			p, err := mcpclient.NewProvider()
 			if err != nil {

@@ -33,8 +33,15 @@ func TestStandardConfigPrefersProjectScopeAndUsesModuleCwd(t *testing.T) {
 		t.Fatalf("expected only the new module config: %#v, %v", cfg, err)
 	}
 	resolved, err := cfg.Resolve("module")
-	if err != nil || resolved.Server.Cwd != filepath.Join(module, "tools") {
-		t.Fatalf("expected cwd relative to module: %#v, %v", resolved, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moduleDir, err := filepath.EvalSymlinks(module)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(moduleDir, "tools"); resolved.Server.Cwd != want {
+		t.Fatalf("cwd = %q, want %q", resolved.Server.Cwd, want)
 	}
 	put(t, modulePath, "broken")
 	if _, err := LoadConfig("", cwd, home); err == nil || !strings.Contains(err.Error(), "config.mcp.json") {

@@ -123,11 +123,11 @@ func rpc(ctx context.Context, state State, method, tool string, args json.RawMes
 	}
 	request := wireRequest{Version: wireVersion, ID: randomID(), Token: state.Token, Method: method, Tool: tool, Args: args, Timeout: timeout}
 	if err = writeFrame(conn, request); err != nil {
-		return nil, rpcFailure(ctx, method)
+		return nil, rpcFailure(ctx, method, err)
 	}
 	var response wireResponse
 	if err = readFrame(conn, &response); err != nil {
-		return nil, rpcFailure(ctx, method)
+		return nil, rpcFailure(ctx, method, err)
 	}
 	if response.ID != request.ID || response.Version != wireVersion {
 		return nil, failure("IPC_PROTOCOL_ERROR", "invalid worker response", 3)
@@ -137,9 +137,13 @@ func rpc(ctx context.Context, state State, method, tool string, args json.RawMes
 	}
 	return response.Data, nil
 }
-func rpcFailure(ctx context.Context, method string) error {
+func rpcFailure(ctx context.Context, method string, err error) error {
 	if ctx.Err() != nil {
 		return ContextError(ctx, method == "call")
+	}
+	// The socket deadline can wake up an I/O operation before the context timer fires.
+	if os.IsTimeout(err) {
+		return contextFailure(context.DeadlineExceeded, method == "call")
 	}
 	if method == "call" {
 		return failure("CALL_OUTCOME_UNKNOWN", "worker response lost; tool outcome may be unknown; do not retry automatically", 3)

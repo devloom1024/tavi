@@ -2,9 +2,11 @@ package mcpclient
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"io"
+	"os"
 	"testing"
 )
 
@@ -15,6 +17,14 @@ func (s shortReader) Read(b []byte) (int, error) {
 		b = b[:3]
 	}
 	return s.r.Read(b)
+}
+
+func TestIPCReportsSocketDeadlineBeforeContextCancellation(t *testing.T) {
+	err := rpcFailure(context.Background(), "call", &os.PathError{Op: "read", Err: os.ErrDeadlineExceeded})
+	diagnostic := operationError(err)
+	if diagnostic.Code != "TIMEOUT" || diagnostic.Exit != 124 {
+		t.Fatalf("socket deadline reported as %v", err)
+	}
 }
 
 type shortWriter struct{ w io.Writer }

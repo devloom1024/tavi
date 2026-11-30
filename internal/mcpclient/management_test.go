@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -80,7 +81,7 @@ func TestManagementStartSelectorsAndStop(t *testing.T) {
 		t.Fatal("ID bypassed project boundary", wrong, err)
 	}
 	filtered, err := p.Inspect(context.Background(), Selector{AllProjects: true, ConfigPath: rb.ConfigPath})
-	if err != nil || len(filtered) != 1 || filtered[0].Project != b {
+	if err != nil || len(filtered) != 1 || filtered[0].Project != rb.Project {
 		t.Fatal(filtered, err)
 	}
 	// A different effective cwd forms a separate slot in the same project.
@@ -108,6 +109,34 @@ func TestManagementStartSelectorsAndStop(t *testing.T) {
 	remaining, err = p.Inspect(context.Background(), Selector{Project: b})
 	if err != nil || len(remaining) != 1 {
 		t.Fatal("other project affected", remaining, err)
+	}
+}
+
+func TestManagementSelectorsMatchSymlinkAliases(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symlinks on Windows can require elevated permissions")
+	}
+	provider := fixtureProvider(t)
+	project, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err = os.Symlink(project, alias); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(project, "removed.json")
+	state := State{
+		ID: randomID(), Key: digest("symlink-selector"), Name: "fixture",
+		Project: alias, ConfigPath: configPath, Token: randomID(),
+	}
+	state.Endpoint = endpoint(provider.Runtime, state.Key)
+	if err = saveState(provider.Runtime, state); err != nil {
+		t.Fatal(err)
+	}
+	states, err := provider.selected(Selector{Project: project, ConfigPath: filepath.Join(alias, "removed.json")})
+	if err != nil || len(states) != 1 || states[0].ID != state.ID {
+		t.Fatalf("expected worker for the aliased paths: %v, %v", states, err)
 	}
 }
 
