@@ -106,6 +106,18 @@ func TestMCPIntegrationCLI(t *testing.T) {
 	if code != 0 || !json.Valid([]byte(out)) || !strings.Contains(out, "9007199254740993") || !strings.Contains(out, "image/png") {
 		t.Fatal(out, err, code)
 	}
+	starts, _ = os.ReadFile(filepath.Join(project, "starts"))
+	if len(strings.Fields(string(starts))) != 1 {
+		t.Fatal("changing the caller directory started a new server with the same configured cwd", string(starts))
+	}
+	starts, _ = os.ReadFile(filepath.Join(project, "starts"))
+	if len(strings.Fields(string(starts))) != 1 {
+		t.Fatal("changing the caller directory started a new server with the same configured cwd", string(starts))
+	}
+	starts, _ = os.ReadFile(filepath.Join(project, "starts"))
+	if len(strings.Fields(string(starts))) != 1 {
+		t.Fatal("changing the caller directory started a new server with the same configured cwd", string(starts))
+	}
 	out, err, code = run(project, "", "mcp", "call", "fixture", "fail", "{}")
 	if code != 4 || !json.Valid([]byte(out)) || !strings.Contains(out, `"isError": true`) {
 		t.Fatal(out, err, code)

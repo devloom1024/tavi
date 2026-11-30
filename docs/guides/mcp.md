@@ -66,7 +66,7 @@ tavi mcp call local tool_name --args-file request.json
 
 支持 `command`、`args`、`env`、`cwd`。command 和 args 分开配置，不把完整 shell 命令放入 command。env 覆盖继承的环境；`${NAME}` 在读取选中 Server 时展开，未设置的变量报错。
 
-新项目配置中的相对 `cwd` 以配置所属的项目或模块目录为基准。旧文件、用户文件和其他显式文件中的相对 `cwd` 仍以文件所在目录为基准。省略 `cwd` 时使用调用目录。Server 按有效工作目录解释参数中的相对路径。裸 `command` 按 Server 的 `PATH` 查找。
+新项目配置中的相对 `cwd` 以配置所属的项目或模块目录为基准。旧文件、用户文件和其他显式文件中的相对 `cwd` 仍以文件所在目录为基准。省略 `cwd` 时使用调用目录。Server 按有效工作目录解释参数中的相对路径。裸 `command` 按 Server 的 `PATH` 查找。macOS 和 Linux 上，stdio Server 的 `PWD` 默认取有效工作目录，也可在 Server 的 `env` 中显式覆盖。
 
 Windows 支持常见 `.cmd` / `.bat` 启动器，但参数或脚本路径包含双引号、百分号或换行时会拒绝启动，因为 cmd 无法透明传递这些值。此时直接配置 `node.exe` / `python.exe` 和脚本参数。
 

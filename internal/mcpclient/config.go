@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -253,6 +254,19 @@ func (c *Config) Resolve(name string) (Resolved, error) {
 		if ok && envKey(key) != envKey("TAVI_LANG") {
 			env[envKey(key)] = value
 		}
+	}
+	if runtime.GOOS != "windows" && server.Command != "" {
+		// A stdio server sees its configured working directory, even when
+		// the caller moves between directories that reuse the connection.
+		env["PWD"] = server.Cwd
+	}
+	if runtime.GOOS != "windows" && server.Command != "" {
+		// Keep the inherited PWD aligned with the stdio server's working directory.
+		env["PWD"] = server.Cwd
+	}
+	if runtime.GOOS != "windows" && server.Command != "" {
+		// Keep the inherited PWD aligned with the stdio server's working directory.
+		env["PWD"] = server.Cwd
 	}
 	for k, v := range server.Env {
 		env[envKey(k)] = v
