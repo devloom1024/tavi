@@ -1,14 +1,15 @@
 package sshclient
 
 import (
-	"bufio"
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
+
+	"github.com/BurntSushi/toml"
 )
 
 const (
@@ -18,13 +19,13 @@ const (
 )
 
 type Config struct {
-	Groups      map[string]Group   `toml:"groups"`
-	Connections map[string]Profile `toml:"connections"`
+	Groups      map[string]Group   `toml:"-"`
+	Connections map[string]Profile `toml:"-"`
 	Path        string             `toml:"-"`
 }
 
 type Group struct {
-	Connections []string `toml:"connections,omitempty"`
+	Connections []string `json:"connections,omitempty"`
 }
 
 type Profile struct {
@@ -44,6 +45,8 @@ type Profile struct {
 	Tags             []string      `toml:"tags,omitempty" json:"tags,omitempty"`
 	Notes            string        `toml:"notes,omitempty" json:"notes,omitempty"`
 	Startup          string        `toml:"startup,omitempty" json:"startup,omitempty"`
+	idleTimeoutSet   bool
+	credentialTTLSet bool
 }
 
 type Forwarding struct {
@@ -56,10 +59,10 @@ func (p Profile) withDefaults() Profile {
 	if p.Port == 0 {
 		p.Port = DefaultPort
 	}
-	if p.IdleTimeout == 0 {
+	if p.IdleTimeout == 0 && !p.idleTimeoutSet {
 		p.IdleTimeout = DefaultIdle
 	}
-	if p.CredentialTTL == 0 {
+	if p.CredentialTTL == 0 && !p.credentialTTLSet {
 		p.CredentialTTL = DefaultCredential
 	}
 	if p.ReconnectLimit < 0 {
@@ -67,13 +70,9 @@ func (p Profile) withDefaults() Profile {
 	}
 	return p
 }
-
 func (p Profile) validate(name string) error {
-	if strings.TrimSpace(name) == "" || strings.ContainsAny(name, "\\") || strings.HasSuffix(name, "/") || strings.Contains(name, "//") {
-		return sshError(CodeConfigInvalid, "name must be a non-empty group/name path", 2, nil)
-	}
-	parts := strings.Split(name, "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || parts[0] == "." || parts[1] == "." || parts[0] == ".." || parts[1] == ".." {
+	parts := strings.Split(NormalizeName(name), "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || strings.ContainsAny(name, "\\") {
 		return sshError(CodeConfigInvalid, "name must be group/name", 2, nil)
 	}
 	if strings.TrimSpace(p.Host) == "" {
@@ -96,11 +95,9 @@ func (p Profile) validate(name string) error {
 	}
 	return nil
 }
-
 func NormalizeName(name string) string {
 	return strings.Trim(strings.Join(strings.FieldsFunc(name, func(r rune) bool { return r == '/' }), "/"), "/")
 }
-
 func DefaultPath(home string) (string, error) {
 	base := os.Getenv("XDG_CONFIG_HOME")
 	if !filepath.IsAbs(base) {
@@ -124,27 +121,172 @@ func LoadConfig(path, home string) (*Config, error) {
 	if err != nil {
 		return nil, sshError(CodeConfigInvalid, fmt.Sprintf("cannot read SSH configuration: %s", path), 2, err)
 	}
-	cfg := &Config{Groups: map[string]Group{}, Connections: map[string]Profile{}, Path: path}
-	if err = decodeTOML(data, cfg); err != nil {
+	c := &Config{Groups: map[string]Group{}, Connections: map[string]Profile{}, Path: path}
+	if err = decodeTOML(data, c); err != nil {
 		return nil, sshError(CodeConfigInvalid, "invalid SSH TOML configuration", 2, err)
 	}
-	if cfg.Groups == nil {
-		cfg.Groups = map[string]Group{}
+	return c, nil
+}
+
+func decodeTOML(data []byte, c *Config) error {
+	var doc map[string]any
+	if _, err := toml.Decode(string(data), &doc); err != nil {
+		return err
 	}
-	if cfg.Connections == nil {
-		cfg.Connections = map[string]Profile{}
+	if groups, ok := doc["groups"]; ok {
+		decodeGroups(groups, c)
 	}
-	for name, profile := range cfg.Connections {
-		profile = profile.withDefaults()
-		if err := profile.validate(name); err != nil {
-			return nil, err
+	if connections, ok := doc["connections"]; ok {
+		decodeConnections(connections, c)
+	}
+	for name, p := range c.Connections {
+		p = p.withDefaults()
+		if err := p.validate(name); err != nil {
+			return err
 		}
-		cfg.Connections[NormalizeName(name)] = profile
+		c.Connections[NormalizeName(name)] = p
 		if NormalizeName(name) != name {
-			delete(cfg.Connections, name)
+			delete(c.Connections, name)
 		}
 	}
-	return cfg, nil
+	return nil
+}
+func decodeGroups(value any, c *Config) {
+	switch x := value.(type) {
+	case map[string]any:
+		for name, raw := range x {
+			row, _ := raw.(map[string]any)
+			g := Group{}
+			if a, ok := row["connections"].([]any); ok {
+				for _, v := range a {
+					if s, ok := v.(string); ok {
+						g.Connections = append(g.Connections, s)
+					}
+				}
+			}
+			c.Groups[name] = g
+		}
+	case []map[string]any:
+		for _, row := range x {
+			if name, ok := row["name"].(string); ok {
+				g := Group{}
+				if a, ok := row["connections"].([]any); ok {
+					for _, v := range a {
+						if s, ok := v.(string); ok {
+							g.Connections = append(g.Connections, s)
+						}
+					}
+				}
+				c.Groups[name] = g
+			}
+		}
+	}
+}
+func decodeConnections(value any, c *Config) {
+	switch x := value.(type) {
+	case map[string]any:
+		for name, raw := range x {
+			row, _ := raw.(map[string]any)
+			c.Connections[NormalizeName(name)] = profileFromMap(row)
+		}
+	case []map[string]any:
+		for _, row := range x {
+			group, _ := row["group"].(string)
+			name, _ := row["name"].(string)
+			if group != "" && name != "" {
+				c.Connections[NormalizeName(group+"/"+name)] = profileFromMap(row)
+			}
+		}
+	}
+}
+func profileFromMap(row map[string]any) Profile {
+	p := Profile{}
+	if v, ok := row["host"].(string); ok {
+		p.Host = v
+	}
+	if v, ok := number(row["port"]); ok {
+		p.Port = v
+	}
+	if v, ok := row["user"].(string); ok {
+		p.User = v
+	}
+	if v, ok := row["auth"].(string); ok {
+		p.Auth = v
+	}
+	if v, ok := row["identity_file"].(string); ok {
+		p.IdentityFile = v
+	}
+	if v, ok := row["known_hosts"].(string); ok {
+		p.KnownHosts = v
+	}
+	if v, ok := row["proxy_jump"].(string); ok {
+		p.ProxyJump = v
+	}
+	if v, ok := duration(row["idle_timeout"]); ok {
+		p.IdleTimeout = v
+		p.idleTimeoutSet = true
+	}
+	if v, ok := duration(row["credential_ttl"]); ok {
+		p.CredentialTTL = v
+		p.credentialTTLSet = true
+	}
+	if v, ok := row["auto_reconnect"].(bool); ok {
+		p.AutoReconnect = v
+	}
+	if v, ok := number(row["reconnect_limit"]); ok {
+		p.ReconnectLimit = v
+	}
+	if v, ok := duration(row["reconnect_backoff"]); ok {
+		p.ReconnectBackoff = v
+	}
+	if v, ok := row["notes"].(string); ok {
+		p.Notes = v
+	}
+	if v, ok := row["startup"].(string); ok {
+		p.Startup = v
+	}
+	if a, ok := row["tags"].([]any); ok {
+		for _, v := range a {
+			if s, ok := v.(string); ok {
+				p.Tags = append(p.Tags, s)
+			}
+		}
+	}
+	if a, ok := row["forwarding"].([]map[string]any); ok {
+		for _, v := range a {
+			p.Forwardings = append(p.Forwardings, Forwarding{Kind: stringValue(v["kind"]), Listen: stringValue(v["listen"]), Target: stringValue(v["target"])})
+		}
+	}
+	if a, ok := row["forwarding"].([]any); ok {
+		for _, raw := range a {
+			if v, ok := raw.(map[string]any); ok {
+				p.Forwardings = append(p.Forwardings, Forwarding{Kind: stringValue(v["kind"]), Listen: stringValue(v["listen"]), Target: stringValue(v["target"])})
+			}
+		}
+	}
+	return p
+}
+func stringValue(v any) string { s, _ := v.(string); return s }
+func number(v any) (int, bool) {
+	switch n := v.(type) {
+	case int64:
+		return int(n), true
+	case int:
+		return n, true
+	case float64:
+		return int(n), true
+	}
+	return 0, false
+}
+func duration(v any) (time.Duration, bool) {
+	if n, ok := number(v); ok {
+		return time.Duration(n), true
+	}
+	if s, ok := v.(string); ok {
+		d, e := time.ParseDuration(s)
+		return d, e == nil
+	}
+	return 0, false
 }
 
 func (c *Config) Validate() error {
@@ -155,7 +297,6 @@ func (c *Config) Validate() error {
 	}
 	return nil
 }
-
 func (c *Config) Save() error {
 	if c == nil || c.Path == "" {
 		return sshError(CodeConfigInvalid, "SSH configuration path is required", 2, nil)
@@ -166,189 +307,82 @@ func (c *Config) Save() error {
 	if err := os.MkdirAll(filepath.Dir(c.Path), 0700); err != nil {
 		return err
 	}
-	data := encodeTOML(c)
 	tmp, err := os.CreateTemp(filepath.Dir(c.Path), ".ssh-config-*")
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
+	name := tmp.Name()
+	defer os.Remove(name)
 	if err = tmp.Chmod(0600); err == nil {
-		_, err = tmp.Write(data)
+		_, err = tmp.Write(encodeTOML(c))
 	}
-	if closeErr := tmp.Close(); err == nil {
-		err = closeErr
+	if e := tmp.Close(); err == nil {
+		err = e
 	}
 	if err != nil {
 		return err
 	}
-	if err = os.Rename(tmpName, c.Path); err != nil {
-		return err
-	}
-	return nil
+	return os.Rename(name, c.Path)
 }
-
-// decodeTOML intentionally supports the small, stable SSH configuration
-// vocabulary without making SSH parsing depend on the Maven configuration
-// library. It accepts [groups.name], [connections."group/name"], strings,
-// integers, booleans and duration strings.
-func decodeTOML(data []byte, c *Config) error {
-	section := ""
-	scanner := bufio.NewScanner(strings.NewReader(string(data)))
-	for scanner.Scan() {
-		line := strings.TrimSpace(strings.SplitN(scanner.Text(), "#", 2)[0])
-		if line == "" {
-			continue
-		}
-		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			section = strings.TrimSpace(line[1 : len(line)-1])
-			continue
-		}
-		key, value, ok := strings.Cut(line, "=")
-		if !ok {
-			return fmt.Errorf("invalid TOML line")
-		}
-		key = strings.Trim(strings.TrimSpace(key), "\"")
-		value = strings.TrimSpace(value)
-		if strings.HasPrefix(section, "connections.") {
-			name := strings.Trim(strings.TrimPrefix(section, "connections."), "\"")
-			p := c.Connections[name]
-			if err := setProfileField(&p, key, value); err != nil {
-				return err
-			}
-			c.Connections[name] = p
-		} else if strings.HasPrefix(section, "groups.") {
-			name := strings.Trim(strings.TrimPrefix(section, "groups."), "\"")
-			g := c.Groups[name]
-			if key == "connections" {
-				v, err := parseStringArray(value)
-				if err != nil {
-					return err
-				}
-				g.Connections = v
-			}
-			c.Groups[name] = g
-		}
-	}
-	return scanner.Err()
-}
-func parseValue(v string) string { return strings.Trim(strings.TrimSpace(v), "\"") }
-func parseDurationValue(v string) (time.Duration, error) {
-	raw := parseValue(v)
-	if raw == "" {
-		return 0, nil
-	}
-	if d, err := time.ParseDuration(raw); err == nil {
-		return d, nil
-	}
-	n, err := strconv.ParseInt(raw, 10, 64)
-	return time.Duration(n), err
-}
-func parseStringArray(v string) ([]string, error) {
-	v = strings.TrimSpace(v)
-	if len(v) < 2 || v[0] != '[' || v[len(v)-1] != ']' {
-		return nil, fmt.Errorf("invalid string array")
-	}
-	var out []string
-	for _, x := range strings.Split(v[1:len(v)-1], ",") {
-		x = strings.TrimSpace(x)
-		if x != "" {
-			out = append(out, parseValue(x))
-		}
-	}
-	return out, nil
-}
-func setProfileField(p *Profile, key, v string) error {
-	switch key {
-	case "host":
-		p.Host = parseValue(v)
-	case "port":
-		n, e := strconv.Atoi(parseValue(v))
-		if e != nil {
-			return e
-		}
-		p.Port = n
-	case "user":
-		p.User = parseValue(v)
-	case "auth":
-		p.Auth = parseValue(v)
-	case "identity_file":
-		p.IdentityFile = parseValue(v)
-	case "known_hosts":
-		p.KnownHosts = parseValue(v)
-	case "proxy_jump":
-		p.ProxyJump = parseValue(v)
-	case "idle_timeout":
-		d, e := parseDurationValue(v)
-		if e != nil {
-			return e
-		}
-		p.IdleTimeout = d
-	case "credential_ttl":
-		d, e := parseDurationValue(v)
-		if e != nil {
-			return e
-		}
-		p.CredentialTTL = d
-	case "auto_reconnect":
-		b, e := strconv.ParseBool(parseValue(v))
-		if e != nil {
-			return e
-		}
-		p.AutoReconnect = b
-	case "reconnect_limit":
-		n, e := strconv.Atoi(parseValue(v))
-		if e != nil {
-			return e
-		}
-		p.ReconnectLimit = n
-	case "reconnect_backoff":
-		d, e := parseDurationValue(v)
-		if e != nil {
-			return e
-		}
-		p.ReconnectBackoff = d
-	case "tags":
-		a, e := parseStringArray(v)
-		if e != nil {
-			return e
-		}
-		p.Tags = a
-	case "notes":
-		p.Notes = parseValue(v)
-	case "startup":
-		p.Startup = parseValue(v)
-	}
-	return nil
-}
-func quote(v string) string { return strconv.Quote(v) }
 func encodeTOML(c *Config) []byte {
-	var b strings.Builder
-	names := c.GroupsList()
-	for _, n := range names {
-		b.WriteString("[groups." + quote(n) + "]\n\n")
-	}
-	for _, name := range c.Names() {
-		p := c.Connections[name]
-		b.WriteString("[connections." + quote(name) + "]\n")
-		b.WriteString("host = " + quote(p.Host) + "\nport = " + strconv.Itoa(p.Port) + "\nuser = " + quote(p.User) + "\n")
-		if p.Auth != "" {
-			b.WriteString("auth = " + quote(p.Auth) + "\n")
-		}
-		if p.IdleTimeout != DefaultIdle {
-			b.WriteString("idle_timeout = " + quote(p.IdleTimeout.String()) + "\n")
-		}
-		if p.CredentialTTL != DefaultCredential {
-			b.WriteString("credential_ttl = " + quote(p.CredentialTTL.String()) + "\n")
-		}
-		if p.AutoReconnect {
-			b.WriteString("auto_reconnect = true\n")
+	var b bytes.Buffer
+	for _, name := range c.GroupsList() {
+		fmt.Fprintf(&b, "[[groups]]\nname = %q\n", name)
+		if members := c.Groups[name].Connections; len(members) > 0 {
+			fmt.Fprintf(&b, "connections = [%s]\n", quoted(members))
 		}
 		b.WriteString("\n")
 	}
-	return []byte(b.String())
+	for _, name := range c.Names() {
+		p := c.Connections[name]
+		parts := strings.SplitN(name, "/", 2)
+		fmt.Fprintf(&b, "[[connections]]\ngroup = %q\nname = %q\nhost = %q\nport = %d\nuser = %q\n", parts[0], parts[1], p.Host, p.Port, p.User)
+		if p.Auth != "" {
+			fmt.Fprintf(&b, "auth = %q\n", p.Auth)
+		}
+		if p.IdentityFile != "" {
+			fmt.Fprintf(&b, "identity_file = %q\n", p.IdentityFile)
+		}
+		if p.KnownHosts != "" {
+			fmt.Fprintf(&b, "known_hosts = %q\n", p.KnownHosts)
+		}
+		if p.ProxyJump != "" {
+			fmt.Fprintf(&b, "proxy_jump = %q\n", p.ProxyJump)
+		}
+		fmt.Fprintf(&b, "idle_timeout = %q\ncredential_ttl = %q\nauto_reconnect = %t\n", p.IdleTimeout.String(), p.CredentialTTL.String(), p.AutoReconnect)
+		if p.ReconnectLimit > 0 {
+			fmt.Fprintf(&b, "reconnect_limit = %d\n", p.ReconnectLimit)
+		}
+		if p.ReconnectBackoff > 0 {
+			fmt.Fprintf(&b, "reconnect_backoff = %q\n", p.ReconnectBackoff.String())
+		}
+		if len(p.Tags) > 0 {
+			fmt.Fprintf(&b, "tags = [%s]\n", quoted(p.Tags))
+		}
+		if p.Notes != "" {
+			fmt.Fprintf(&b, "notes = %q\n", p.Notes)
+		}
+		if p.Startup != "" {
+			fmt.Fprintf(&b, "startup = %q\n", p.Startup)
+		}
+		if len(p.Forwardings) > 0 {
+			parts := make([]string, 0, len(p.Forwardings))
+			for _, f := range p.Forwardings {
+				parts = append(parts, fmt.Sprintf("{ kind = %q, listen = %q, target = %q }", f.Kind, f.Listen, f.Target))
+			}
+			fmt.Fprintf(&b, "forwarding = [%s]\n", strings.Join(parts, ", "))
+		}
+		b.WriteString("\n")
+	}
+	return b.Bytes()
 }
-
+func quoted(v []string) string {
+	out := make([]string, len(v))
+	for i, s := range v {
+		out[i] = fmt.Sprintf("%q", s)
+	}
+	return strings.Join(out, ",")
+}
 func (c *Config) Names() []string {
 	out := make([]string, 0, len(c.Connections))
 	for n := range c.Connections {
@@ -387,6 +421,7 @@ func (c *Config) Add(name string, p Profile) error {
 	if _, ok := c.Groups[group]; !ok {
 		c.Groups[group] = Group{}
 	}
+	c.Groups[group] = Group{Connections: append(c.Groups[group].Connections, name)}
 	return nil
 }
 func (c *Config) Remove(name string) error {
@@ -395,5 +430,16 @@ func (c *Config) Remove(name string) error {
 		return sshError(CodeProfileNotFound, "SSH profile not found: "+name, 2, nil)
 	}
 	delete(c.Connections, name)
+	group := strings.Split(name, "/")[0]
+	if g, ok := c.Groups[group]; ok {
+		next := g.Connections[:0]
+		for _, member := range g.Connections {
+			if NormalizeName(member) != name {
+				next = append(next, member)
+			}
+		}
+		g.Connections = next
+		c.Groups[group] = g
+	}
 	return nil
 }

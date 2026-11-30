@@ -10,6 +10,7 @@ import (
 	mcpcli "tavi/cmd/mcp"
 	"tavi/internal/application"
 	"tavi/internal/i18n"
+	"tavi/internal/sshclient"
 )
 
 func NewRootCmd() *cobra.Command {
@@ -24,6 +25,8 @@ func NewRootCmd() *cobra.Command {
 		RunE: func(c *cobra.Command, _ []string) error { return c.Help() },
 	}
 	root.CompletionOptions.DisableDefaultCmd = true
+	worker := &cobra.Command{Use: "__ssh_worker", Hidden: true, Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return sshclient.RunWorker(c.Context(), c.InOrStdin()) }}
+	root.AddCommand(worker)
 	mvn := newMavenCommand(&dryRun)
 	root.Flags().BoolVar(&dryRun, "dry-run", false, "Preview Maven execution; use before mvn")
 	checkRootFlags := func(c *cobra.Command, _ []string) error {

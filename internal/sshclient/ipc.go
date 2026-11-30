@@ -15,6 +15,8 @@ type IPCRequest struct {
 	Token   string          `json:"token"`
 	Method  string          `json:"method"`
 	Args    json.RawMessage `json:"args,omitempty"`
+	Command string          `json:"command,omitempty"`
+	Timeout int64           `json:"timeoutNanos,omitempty"`
 }
 type IPCResponse struct {
 	Version int             `json:"version"`

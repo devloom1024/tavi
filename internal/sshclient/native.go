@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -25,6 +26,16 @@ type NativeConnector struct {
 	Dialer      net.Dialer
 	Timeout     time.Duration
 	AgentSocket string
+}
+
+type Shell interface {
+	io.ReadWriteCloser
+	Resize(cols, rows uint32) error
+	Wait() error
+	Stderr() io.Reader
+}
+type InteractiveConnection interface {
+	OpenShell(context.Context, uint32, uint32) (Shell, error)
 }
 
 func (c NativeConnector) Connect(ctx context.Context, p Profile, credential Credential) (Connection, error) {
@@ -158,3 +169,56 @@ func (c *nativeConnection) Close() error {
 	}
 	return c.client.Close()
 }
+
+type nativeShell struct {
+	session *ssh.Session
+	stdin   io.WriteCloser
+	stdout  io.Reader
+	stderr  io.Reader
+}
+
+func (c *nativeConnection) OpenShell(ctx context.Context, cols, rows uint32) (Shell, error) {
+	_ = ctx
+	session, err := c.client.NewSession()
+	if err != nil {
+		return nil, sshError(CodeConnectFailed, "cannot open SSH shell", 3, err)
+	}
+	if cols == 0 {
+		cols = 80
+	}
+	if rows == 0 {
+		rows = 24
+	}
+	if err = session.RequestPty("xterm", int(rows), int(cols), ssh.TerminalModes{}); err != nil {
+		_ = session.Close()
+		return nil, sshError(CodeConnectFailed, "cannot allocate remote PTY", 3, err)
+	}
+	stdin, err := session.StdinPipe()
+	if err != nil {
+		_ = session.Close()
+		return nil, sshError(CodeConnectFailed, "cannot open PTY input", 3, err)
+	}
+	stdout, err := session.StdoutPipe()
+	if err != nil {
+		_ = session.Close()
+		return nil, sshError(CodeConnectFailed, "cannot open PTY output", 3, err)
+	}
+	stderr, err := session.StderrPipe()
+	if err != nil {
+		_ = session.Close()
+		return nil, sshError(CodeConnectFailed, "cannot open PTY error stream", 3, err)
+	}
+	if err = session.Shell(); err != nil {
+		_ = session.Close()
+		return nil, sshError(CodeConnectFailed, "cannot start remote shell", 3, err)
+	}
+	return &nativeShell{session: session, stdin: stdin, stdout: stdout, stderr: stderr}, nil
+}
+func (s *nativeShell) Read(p []byte) (int, error)  { return s.stdout.Read(p) }
+func (s *nativeShell) Write(p []byte) (int, error) { return s.stdin.Write(p) }
+func (s *nativeShell) Close() error                { _ = s.stdin.Close(); return s.session.Close() }
+func (s *nativeShell) Resize(cols, rows uint32) error {
+	return s.session.WindowChange(int(rows), int(cols))
+}
+func (s *nativeShell) Wait() error       { return s.session.Wait() }
+func (s *nativeShell) Stderr() io.Reader { return s.stderr }

@@ -121,3 +121,42 @@ func TestConfigDefaultsAndExplicitPath(t *testing.T) {
 		t.Fatalf("expected profile error: %v", err)
 	}
 }
+
+func TestConfigLoadsOfficialRecordFormatAndPreservesZeroAndFields(t *testing.T) {
+	path := t.TempDir() + "/config.toml"
+	data := `[[groups]]
+name = "production"
+
+[[connections]]
+group = "production"
+name = "api"
+host = "example.test"
+port = 2200
+user = "deploy"
+idle_timeout = "0s"
+credential_ttl = "30s"
+identity_file = "/tmp/id_ed25519"
+known_hosts = "/tmp/known_hosts"
+proxy_jump = "bastion"
+tags = ["prod", "api"]
+notes = "primary"
+startup = "tmux new -A"
+`
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := cfg.Profile("production/api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.IdleTimeout != 0 || p.CredentialTTL != 30*time.Second || p.IdentityFile == "" || p.KnownHosts == "" || p.ProxyJump != "bastion" || len(p.Tags) != 2 || p.Notes == "" || p.Startup == "" {
+		t.Fatalf("fields were not preserved: %#v", p)
+	}
+	if got := cfg.Names(); len(got) != 1 || got[0] != "production/api" {
+		t.Fatalf("names=%v", got)
+	}
+}

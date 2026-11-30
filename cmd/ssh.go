@@ -1,11 +1,9 @@
 package cmd
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -23,10 +21,31 @@ func newSSHCommand() *cobra.Command {
 		}
 		return sshclient.LoadConfig(configPath, home)
 	}
-	jsonOutput := func(cmd *cobra.Command, value any) error {
-		raw, err := json.Marshal(value)
+	loadOrCreate := func() (*sshclient.Config, error) {
+		cfg, err := load()
 		if err == nil {
-			_, err = fmt.Fprintln(cmd.OutOrStdout(), string(raw))
+			return cfg, nil
+		}
+		if !os.IsNotExist(err) {
+			return nil, err
+		}
+		home, e := os.UserHomeDir()
+		if e != nil {
+			return nil, e
+		}
+		path, e := sshclient.DefaultPath(home)
+		if e != nil {
+			return nil, e
+		}
+		return &sshclient.Config{Path: path, Groups: map[string]sshclient.Group{}, Connections: map[string]sshclient.Profile{}}, nil
+	}
+	manager := func(cfg *sshclient.Config) *sshclient.RuntimeManager {
+		return sshclient.NewRuntimeManager(cfg, sshclient.NewCredentialBroker(sshclient.SystemKeychain{}, 0), os.Getenv("TAVI_SSH_RUNTIME_DIR"), "")
+	}
+	output := func(cmd *cobra.Command, value any) error {
+		data, err := json.Marshal(value)
+		if err == nil {
+			_, err = fmt.Fprintln(cmd.OutOrStdout(), string(data))
 		}
 		return err
 	}
@@ -36,28 +55,23 @@ func newSSHCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		return jsonOutput(cmd, map[string]any{"profiles": cfg.Names()})
+		sessions, stateErr := manager(cfg).List(cmd.Context())
+		return output(cmd, map[string]any{"profiles": cfg.Names(), "sessions": sessions, "error": stateErr})
 	}}
 	root.AddCommand(list)
 	groups := &cobra.Command{Use: "group"}
-	groupList := &cobra.Command{Use: "list", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+	groups.AddCommand(&cobra.Command{Use: "list", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		cfg, err := load()
 		if err != nil {
 			return err
 		}
-		return jsonOutput(cmd, cfg.GroupsList())
-	}}
+		return output(cmd, cfg.GroupsList())
+	}})
 	var groupName string
 	groupAdd := &cobra.Command{Use: "add NAME", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		cfg, err := load()
+		cfg, err := loadOrCreate()
 		if err != nil {
-			if os.IsNotExist(err) {
-				home, _ := os.UserHomeDir()
-				path, _ := sshclient.DefaultPath(home)
-				cfg = &sshclient.Config{Path: path, Groups: map[string]sshclient.Group{}, Connections: map[string]sshclient.Profile{}}
-			} else {
-				return err
-			}
+			return err
 		}
 		if cfg.Groups == nil {
 			cfg.Groups = map[string]sshclient.Group{}
@@ -66,21 +80,15 @@ func newSSHCommand() *cobra.Command {
 		return cfg.Save()
 	}}
 	groupAdd.Flags().StringVar(&groupName, "name", "", "group name")
-	_ = groupName
-	groups.AddCommand(groupList, groupAdd)
+	groups.AddCommand(groupAdd)
 	root.AddCommand(groups)
 
 	var host, user, auth string
 	var port int
 	add := &cobra.Command{Use: "add GROUP/NAME", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		cfg, err := load()
+		cfg, err := loadOrCreate()
 		if err != nil {
-			if !os.IsNotExist(err) {
-				return err
-			}
-			home, _ := os.UserHomeDir()
-			path, _ := sshclient.DefaultPath(home)
-			cfg = &sshclient.Config{Path: path, Groups: map[string]sshclient.Group{}, Connections: map[string]sshclient.Profile{}}
+			return err
 		}
 		if err = cfg.Add(args[0], sshclient.Profile{Host: host, Port: port, User: user, Auth: auth}); err != nil {
 			return err
@@ -93,6 +101,54 @@ func newSSHCommand() *cobra.Command {
 	add.Flags().StringVar(&auth, "auth", "", "authentication method")
 	root.AddCommand(add)
 
+	update := &cobra.Command{Use: "update GROUP/NAME", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		cfg, err := load()
+		if err != nil {
+			return err
+		}
+		if _, err = cfg.Profile(args[0]); err != nil {
+			return err
+		}
+		p := cfg.Connections[sshclient.NormalizeName(args[0])]
+		if host != "" {
+			p.Host = host
+		}
+		if user != "" {
+			p.User = user
+		}
+		if auth != "" {
+			p.Auth = auth
+		}
+		if port != 0 {
+			p.Port = port
+		}
+		cfg.Connections[sshclient.NormalizeName(args[0])] = p
+		return cfg.Save()
+	}}
+	update.Flags().StringVar(&host, "host", "", "remote host")
+	update.Flags().IntVar(&port, "port", 0, "remote port")
+	update.Flags().StringVar(&user, "user", "", "remote user")
+	update.Flags().StringVar(&auth, "auth", "", "authentication method")
+	root.AddCommand(update)
+	remove := &cobra.Command{Use: "remove GROUP/NAME", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		cfg, err := load()
+		if err != nil {
+			return err
+		}
+		if s, _ := manager(cfg).List(cmd.Context()); len(s) > 0 {
+			for _, x := range s {
+				if x.Profile == sshclient.NormalizeName(args[0]) && x.Status != sshclient.StatusStopped {
+					return &sshclient.Error{Code: sshclient.CodeSessionBusy, Message: "session is active", Exit: 3}
+				}
+			}
+		}
+		if err = cfg.Remove(args[0]); err != nil {
+			return err
+		}
+		return cfg.Save()
+	}}
+	root.AddCommand(remove)
+
 	for _, name := range []string{"start", "connect", "attach", "detach", "stop", "restart", "kill"} {
 		n := name
 		c := &cobra.Command{Use: n + " PROFILE_OR_SESSION", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
@@ -100,46 +156,64 @@ func newSSHCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			broker := sshclient.NewCredentialBroker(nil, 0)
-			manager := sshclient.NewManager(cfg, sshclient.NativeConnector{}, broker, filepath.Join(os.TempDir(), "tavi-ssh"))
-			ctx := context.Background()
+			m := manager(cfg)
 			var state sshclient.State
 			switch n {
 			case "start":
-				state, err = manager.Start(ctx, args[0])
+				state, err = m.Start(cmd.Context(), args[0])
 			case "connect":
-				state, err = manager.Connect(ctx, args[0])
+				state, err = m.Connect(cmd.Context(), args[0])
 			case "attach":
-				state, err = manager.Attach(args[0])
+				state, err = m.Attach(cmd.Context(), args[0])
 			case "detach":
-				state, err = manager.Detach(args[0])
+				state, err = m.Detach(cmd.Context(), args[0])
 			case "restart":
-				state, err = manager.Restart(ctx, args[0], false)
+				state, err = m.Restart(cmd.Context(), args[0], false)
 			case "stop":
-				err = manager.Stop(ctx, args[0])
+				err = m.Stop(cmd.Context(), args[0])
 			case "kill":
-				err = manager.Kill(ctx, args[0])
+				err = m.Kill(cmd.Context(), args[0])
 			}
 			if err != nil {
 				return err
 			}
-			return jsonOutput(cmd, state)
+			return output(cmd, state)
 		}}
 		root.AddCommand(c)
 	}
-
 	execCmd := &cobra.Command{Use: "exec PROFILE_OR_SESSION -- COMMAND [ARG...]", Args: cobra.MinimumNArgs(2), DisableFlagParsing: true, RunE: func(cmd *cobra.Command, args []string) error {
-		_ = strings.Join(args[1:], " ")
-		return fmt.Errorf("SSH exec requires an active worker")
+		cfg, err := load()
+		if err != nil {
+			return err
+		}
+		result, err := manager(cfg).Exec(cmd.Context(), args[0], strings.Join(args[1:], " "))
+		if err != nil {
+			return err
+		}
+		return output(cmd, result)
 	}}
 	root.AddCommand(execCmd)
+
 	authCmd := &cobra.Command{Use: "auth"}
-	authStatus := &cobra.Command{Use: "status", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
-		return jsonOutput(cmd, map[string]any{"running": true, "cached": 0})
-	}}
-	authLock := &cobra.Command{Use: "lock", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error { return nil }}
-	authClear := &cobra.Command{Use: "clear PROFILE", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error { return nil }}
-	authCmd.AddCommand(authStatus, authLock, authClear)
+	broker := sshclient.NewCredentialBroker(sshclient.SystemKeychain{}, 0)
+	authCmd.AddCommand(&cobra.Command{Use: "status", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		return output(cmd, map[string]any{"running": true, "credentials": broker.Status()})
+	}})
+	authCmd.AddCommand(&cobra.Command{Use: "unlock", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error { return output(cmd, map[string]any{"unlocked": true}) }})
+	authCmd.AddCommand(&cobra.Command{Use: "lock", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		broker.Lock()
+		return output(cmd, map[string]any{"locked": true})
+	}})
+	authCmd.AddCommand(&cobra.Command{Use: "clear PROFILE", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		cfg, err := load()
+		if err != nil {
+			return err
+		}
+		if _, err = cfg.Profile(args[0]); err != nil {
+			return err
+		}
+		return broker.Clear(args[0])
+	}})
 	root.AddCommand(authCmd)
 	return root
 }

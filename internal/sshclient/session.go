@@ -35,6 +35,7 @@ type State struct {
 	LastUsedAt  time.Time     `json:"lastUsedAt"`
 	ExpiresAt   *time.Time    `json:"expiresAt,omitempty"`
 	ActiveExecs int           `json:"activeExecs"`
+	Health      string        `json:"health,omitempty"`
 	Forwardings []Forwarding  `json:"forwardings,omitempty"`
 	Attached    bool          `json:"attached"`
 	LastError   string        `json:"lastError,omitempty"`
@@ -64,20 +65,22 @@ type Session struct {
 	runtime   string
 	token     string
 	active    map[string]context.CancelFunc
+	onExpire  func()
 }
 
 type Manager struct {
-	mu        sync.Mutex
-	profiles  *Config
-	connector Connector
-	broker    *CredentialBroker
-	runtime   string
-	sessions  map[string]*Session
-	clock     func() time.Time
+	mu           sync.Mutex
+	profiles     *Config
+	connector    Connector
+	broker       *CredentialBroker
+	runtime      string
+	sessions     map[string]*Session
+	clock        func() time.Time
+	DrainTimeout time.Duration
 }
 
 func NewManager(cfg *Config, connector Connector, broker *CredentialBroker, runtime string) *Manager {
-	return &Manager{profiles: cfg, connector: connector, broker: broker, runtime: runtime, sessions: map[string]*Session{}, clock: time.Now}
+	return &Manager{profiles: cfg, connector: connector, broker: broker, runtime: runtime, sessions: map[string]*Session{}, clock: time.Now, DrainTimeout: 30 * time.Second}
 }
 func (m *Manager) now() time.Time {
 	if m.clock != nil {
@@ -110,7 +113,8 @@ func (m *Manager) Start(ctx context.Context, name string) (State, error) {
 			return snapshot, nil
 		}
 	}
-	s := &Session{State: State{ID: randomID(), Profile: name, Status: StatusStarting, StartedAt: m.now(), LastUsedAt: m.now()}, profile: p, runtime: m.runtime, token: randomID(), active: map[string]context.CancelFunc{}}
+	s := &Session{State: State{ID: randomID(), Profile: name, Status: StatusStarting, StartedAt: m.now(), LastUsedAt: m.now(), Forwardings: append([]Forwarding(nil), p.Forwardings...)}, profile: p, runtime: m.runtime, token: randomID(), active: map[string]context.CancelFunc{}}
+	s.onExpire = func() { m.expire(s.ID) }
 	m.sessions[s.ID] = s
 	m.mu.Unlock()
 	if err := m.persist(s); err != nil {
@@ -121,14 +125,20 @@ func (m *Manager) Start(ctx context.Context, name string) (State, error) {
 	s.Status = StatusConnecting
 	s.mu.Unlock()
 	_ = m.persist(s)
-	if m.broker == nil {
-		m.fail(s, sshError(CodeCredentialRequired, "credential broker is unavailable", 3, ErrCredentialMissing))
-		return State{}, s.errState()
-	}
-	credential, err := m.broker.Use(name)
-	if err != nil {
-		m.fail(s, err)
-		return State{}, err
+	var credential Credential
+	if p.Auth != "agent" {
+		if m.broker == nil {
+			if p.Auth == "password" || p.Auth == "key" {
+				m.fail(s, sshError(CodeCredentialRequired, "credential broker is unavailable", 3, ErrCredentialMissing))
+				return State{}, s.errState()
+			}
+		} else {
+			credential, err = m.broker.Use(name)
+			if err != nil && p.Auth != "" {
+				m.fail(s, err)
+				return State{}, err
+			}
+		}
 	}
 	if m.connector == nil {
 		m.fail(s, sshError(CodeConnectFailed, "SSH connector is unavailable", 3, nil))
@@ -252,10 +262,7 @@ func (m *Manager) Restart(ctx context.Context, id string, force bool) (State, er
 		return State{}, err
 	}
 	s.mu.Lock()
-	if s.ActiveExecs > 0 && !force {
-		s.mu.Unlock()
-		return State{}, sshError(CodeSessionBusy, "session has active work", 3, nil)
-	}
+	previous := s.Status
 	s.Status = StatusDraining
 	if force {
 		for _, cancel := range s.active {
@@ -263,6 +270,16 @@ func (m *Manager) Restart(ctx context.Context, id string, force bool) (State, er
 		}
 	}
 	s.mu.Unlock()
+	if !force {
+		if err := waitSessionIdle(ctx, s, m.DrainTimeout); err != nil {
+			s.mu.Lock()
+			if s.Status == StatusDraining {
+				s.Status = previous
+			}
+			s.mu.Unlock()
+			return State{}, err
+		}
+	}
 	if err := m.end(ctx, id, force); err != nil {
 		return State{}, err
 	}
@@ -279,10 +296,7 @@ func (m *Manager) end(ctx context.Context, id string, force bool) error {
 		s.mu.Unlock()
 		return nil
 	}
-	if s.ActiveExecs > 0 && !force {
-		s.mu.Unlock()
-		return sshError(CodeSessionBusy, "session has active work", 3, nil)
-	}
+	previous := s.Status
 	s.Status = StatusDraining
 	if force {
 		for _, cancel := range s.active {
@@ -291,6 +305,16 @@ func (m *Manager) end(ctx context.Context, id string, force bool) error {
 	}
 	conn := s.conn
 	s.mu.Unlock()
+	if !force {
+		if err := waitSessionIdle(ctx, s, m.DrainTimeout); err != nil {
+			s.mu.Lock()
+			if s.Status == StatusDraining {
+				s.Status = previous
+			}
+			s.mu.Unlock()
+			return err
+		}
+	}
 	if conn != nil {
 		if err := conn.Close(); err != nil && !force {
 			return sshError(CodeWorkerUnavailable, "worker cleanup failed", 3, err)
@@ -307,6 +331,34 @@ func (m *Manager) end(ctx context.Context, id string, force bool) error {
 	return nil
 }
 
+func waitSessionIdle(ctx context.Context, s *Session, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		s.mu.Lock()
+		active := s.ActiveExecs
+		s.mu.Unlock()
+		if active == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			if ctx.Err() == context.DeadlineExceeded {
+				return sshError(CodeTimeout, "drain timed out", 124, ctx.Err())
+			}
+			return sshError(CodeCancelled, "drain cancelled", 130, ctx.Err())
+		case <-timer.C:
+			return sshError(CodeSessionBusy, "active work did not finish before drain timeout", 3, nil)
+		case <-tick.C:
+		}
+	}
+}
+
 func (m *Manager) Sweep(now time.Time) []string {
 	m.mu.Lock()
 	list := make([]*Session, 0, len(m.sessions))
@@ -317,7 +369,7 @@ func (m *Manager) Sweep(now time.Time) []string {
 	var removed []string
 	for _, s := range list {
 		s.mu.Lock()
-		expired := !s.Attached && s.ActiveExecs == 0 && s.Status == StatusDetached && s.ExpiresAt != nil && !now.Before(*s.ExpiresAt)
+		expired := !s.Attached && s.ActiveExecs == 0 && len(s.Forwardings) == 0 && (s.Status == StatusDetached || s.Status == StatusReady) && s.ExpiresAt != nil && !now.Before(*s.ExpiresAt)
 		id := s.ID
 		s.mu.Unlock()
 		if expired {
@@ -360,7 +412,12 @@ func (m *Manager) session(id string) (*Session, error) {
 }
 func (m *Manager) remove(id string) { m.mu.Lock(); delete(m.sessions, id); m.mu.Unlock() }
 func (s *Session) scheduleExpiryLocked() {
-	if s.profile.IdleTimeout == 0 {
+	if s.idleTimer != nil {
+		s.idleTimer.Stop()
+		s.idleTimer = nil
+	}
+	if s.profile.IdleTimeout == 0 || s.ActiveExecs > 0 || s.Attached || len(s.Forwardings) > 0 {
+		s.ExpiresAt = nil
 		return
 	}
 	d := s.profile.IdleTimeout
@@ -369,8 +426,23 @@ func (s *Session) scheduleExpiryLocked() {
 	}
 	expires := s.LastUsedAt.Add(d)
 	s.ExpiresAt = &expires
-	if s.idleTimer != nil {
-		s.idleTimer.Stop()
+	if s.onExpire != nil {
+		s.idleTimer = time.AfterFunc(d, s.onExpire)
+	}
+}
+func (m *Manager) expire(id string) {
+	s, err := m.session(id)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	expired := !s.Attached && s.ActiveExecs == 0 && len(s.Forwardings) == 0 && (s.Status == StatusReady || s.Status == StatusDetached) && s.ExpiresAt != nil && !m.now().Before(*s.ExpiresAt)
+	if expired {
+		s.Status = StatusDraining
+	}
+	s.mu.Unlock()
+	if expired {
+		_ = m.end(context.Background(), id, true)
 	}
 }
 func (s *Session) errState() error {

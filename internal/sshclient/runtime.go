@@ -1,0 +1,591 @@
+package sshclient
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+type RuntimeManager struct {
+	Config       *Config
+	Broker       *CredentialBroker
+	Runtime      string
+	Binary       string
+	StartTimeout time.Duration
+	DrainTimeout time.Duration
+}
+type workerDiskState struct {
+	State
+	Endpoint string `json:"endpoint"`
+}
+type workerBootstrap struct {
+	Profile    Profile    `json:"profile"`
+	Name       string     `json:"name"`
+	Credential Credential `json:"credential,omitempty"`
+	ID         string     `json:"id"`
+	Token      string     `json:"token"`
+	Runtime    string     `json:"runtime"`
+	Endpoint   string     `json:"endpoint"`
+}
+
+func NewRuntimeManager(cfg *Config, broker *CredentialBroker, runtime, binary string) *RuntimeManager {
+	if runtime == "" {
+		runtime = filepath.Join(os.TempDir(), "tavi-ssh")
+	}
+	if binary == "" {
+		binary, _ = os.Executable()
+	}
+	return &RuntimeManager{Config: cfg, Broker: broker, Runtime: runtime, Binary: binary, StartTimeout: 30 * time.Second, DrainTimeout: 30 * time.Second}
+}
+func (m *RuntimeManager) ensureRuntime() error {
+	if err := os.MkdirAll(m.Runtime, 0700); err != nil {
+		return err
+	}
+	return os.Chmod(m.Runtime, 0700)
+}
+func (m *RuntimeManager) statePath(id string) string { return filepath.Join(m.Runtime, id+".json") }
+func (m *RuntimeManager) tokenPath(id string) string { return filepath.Join(m.Runtime, id+".token") }
+func (m *RuntimeManager) endpoint(id string) string  { return filepath.Join(m.Runtime, id+".sock") }
+func (m *RuntimeManager) profileLock(name string) (func(), error) {
+	if err := m.ensureRuntime(); err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256([]byte(name))
+	dir := filepath.Join(m.Runtime, "slot-"+hex.EncodeToString(sum[:8])+".lock")
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		err := os.Mkdir(dir, 0700)
+		if err == nil {
+			return func() { _ = os.Remove(dir) }, nil
+		}
+		if !os.IsExist(err) {
+			return nil, err
+		}
+		if time.Now().After(deadline) {
+			return nil, sshError(CodeSessionBusy, "profile slot is busy", 3, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+func (m *RuntimeManager) getCredential(ctx context.Context, name string, p Profile) (Credential, error) {
+	if p.Auth == "agent" {
+		return Credential{}, nil
+	}
+	if m.Broker == nil {
+		if p.Auth == "password" || p.Auth == "key" {
+			return Credential{}, sshError(CodeCredentialRequired, "credential is required", 3, ErrCredentialMissing)
+		}
+		return Credential{}, nil
+	}
+	c, err := m.Broker.Use(name)
+	if err != nil && p.Auth == "" {
+		var e *Error
+		if errors.As(err, &e) && e.Code == CodeCredentialRequired {
+			return Credential{}, nil
+		}
+	}
+	return c, err
+}
+
+func (m *RuntimeManager) Start(ctx context.Context, name string) (State, error) {
+	p, err := m.Config.Profile(name)
+	if err != nil {
+		return State{}, err
+	}
+	unlock, err := m.profileLock(name)
+	if err != nil {
+		return State{}, err
+	}
+	defer unlock()
+	if old, ok := m.find(name); ok {
+		if live, e := m.ping(ctx, old); e == nil {
+			return live, nil
+		} else if processAliveRuntime(old.PID) {
+			return State{}, sshError(CodeWorkerUnavailable, "worker is alive but not responding", 3, e)
+		} else {
+			m.cleanup(old)
+		}
+	}
+	cred, err := m.getCredential(ctx, name, p)
+	if err != nil {
+		return State{}, err
+	}
+	id, token := randomID(), randomID()
+	endpoint := m.endpoint(id)
+	if err := m.ensureRuntime(); err != nil {
+		return State{}, err
+	}
+	cmd := exec.Command(m.Binary, "__ssh_worker")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return State{}, err
+	}
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	if err = cmd.Start(); err != nil {
+		return State{}, sshError(CodeWorkerUnavailable, "cannot start SSH worker", 3, err)
+	}
+	state := workerDiskState{State: State{ID: id, Profile: name, PID: cmd.Process.Pid, Status: StatusStarting, StartedAt: time.Now(), LastUsedAt: time.Now()}, Endpoint: endpoint}
+	if err = m.writeState(state, token); err != nil {
+		_ = cmd.Process.Kill()
+		return State{}, err
+	}
+	encErr := make(chan error, 1)
+	go func() {
+		encErr <- json.NewEncoder(stdin).Encode(workerBootstrap{Profile: p, Name: name, Credential: cred, ID: id, Token: token, Runtime: m.Runtime, Endpoint: endpoint})
+		_ = stdin.Close()
+	}()
+	if err := <-encErr; err != nil {
+		_ = cmd.Process.Kill()
+		m.cleanup(state)
+		return State{}, err
+	}
+	deadline := time.Now().Add(m.StartTimeout)
+	for time.Now().Before(deadline) {
+		if live, e := m.ping(ctx, state); e == nil {
+			return live, nil
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	_ = cmd.Process.Kill()
+	m.cleanup(state)
+	return State{}, sshError(CodeWorkerUnavailable, "SSH worker did not become ready", 3, nil)
+}
+func (m *RuntimeManager) Connect(ctx context.Context, name string) (State, error) {
+	s, err := m.Start(ctx, name)
+	if err != nil {
+		return State{}, err
+	}
+	return m.Attach(ctx, s.ID)
+}
+func (m *RuntimeManager) List(ctx context.Context) ([]State, error) {
+	if err := m.ensureRuntime(); err != nil {
+		return nil, err
+	}
+	paths, _ := filepath.Glob(filepath.Join(m.Runtime, "*.json"))
+	out := []State{}
+	var final error
+	for _, path := range paths {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			final = sshError(CodeWorkerUnavailable, "cannot read worker metadata", 3, err)
+			continue
+		}
+		var s workerDiskState
+		if json.Unmarshal(b, &s) != nil || s.ID == "" || s.Endpoint == "" {
+			final = sshError(CodeWorkerUnavailable, "corrupt worker metadata", 3, nil)
+			continue
+		}
+		if live, e := m.ping(ctx, s); e == nil {
+			out = append(out, live)
+		} else if processAliveRuntime(s.PID) {
+			s.Health = "unavailable"
+			out = append(out, s.State)
+			final = e
+		} else {
+			m.cleanup(s)
+		}
+	}
+	for _, name := range m.Config.Names() {
+		found := false
+		for _, s := range out {
+			if s.Profile == name {
+				found = true
+				break
+			}
+		}
+		if !found {
+			out = append(out, State{Profile: name, Status: StatusStopped})
+		}
+	}
+	return out, final
+}
+func (m *RuntimeManager) Attach(ctx context.Context, id string) (State, error) {
+	return m.control(ctx, id, "attach", "")
+}
+func (m *RuntimeManager) Detach(ctx context.Context, id string) (State, error) {
+	return m.control(ctx, id, "detach", "")
+}
+func (m *RuntimeManager) Exec(ctx context.Context, id, command string) (ExecResult, error) {
+	state, err := m.lookup(id)
+	if err != nil {
+		if found, ok := m.find(id); ok {
+			state = found
+		} else {
+			return ExecResult{}, err
+		}
+	}
+	raw, err := m.callWithToken(ctx, state, IPCRequest{Method: "exec", Command: command, Timeout: time.Until(deadlineOr(ctx, time.Now().Add(120*time.Second))).Nanoseconds()})
+	if err != nil {
+		return ExecResult{}, err
+	}
+	var out ExecResult
+	if err = json.Unmarshal(raw, &out); err != nil {
+		return ExecResult{}, sshError(CodeWorkerUnavailable, "invalid exec response", 3, err)
+	}
+	return out, nil
+}
+func (m *RuntimeManager) Stop(ctx context.Context, id string) error {
+	return m.end(ctx, id, "stop", false)
+}
+func (m *RuntimeManager) Kill(ctx context.Context, id string) error {
+	return m.end(ctx, id, "kill", true)
+}
+func (m *RuntimeManager) Restart(ctx context.Context, id string, force bool) (State, error) {
+	s, err := m.lookup(id)
+	if err != nil {
+		return State{}, err
+	}
+	if !force {
+		if _, err := m.control(ctx, id, "drain", ""); err != nil {
+			return State{}, err
+		}
+	} else {
+		_ = m.end(ctx, id, "kill", true)
+	}
+	if !force {
+		if err := m.end(ctx, id, "stop", false); err != nil {
+			return State{}, err
+		}
+	}
+	return m.Start(ctx, s.Profile)
+}
+func (m *RuntimeManager) end(ctx context.Context, id, method string, force bool) error {
+	s, err := m.lookup(id)
+	if err != nil {
+		return err
+	}
+	_, err = m.call(ctx, id, IPCRequest{Method: method})
+	if err != nil && force {
+		_ = killRuntime(s.PID)
+	}
+	if err != nil && !force {
+		return err
+	}
+	deadline := time.Now().Add(m.DrainTimeout)
+	for processAliveRuntime(s.PID) && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if processAliveRuntime(s.PID) {
+		return sshError(CodeWorkerUnavailable, "worker cleanup was not confirmed", 3, nil)
+	}
+	m.cleanup(s)
+	return nil
+}
+func (m *RuntimeManager) control(ctx context.Context, id, method, arg string) (State, error) {
+	raw, err := m.call(ctx, id, IPCRequest{Method: method, Args: json.RawMessage(arg)})
+	if err != nil {
+		return State{}, err
+	}
+	var s State
+	if err = json.Unmarshal(raw, &s); err != nil {
+		return State{}, sshError(CodeWorkerUnavailable, "invalid worker response", 3, err)
+	}
+	return s, nil
+}
+func (m *RuntimeManager) lookup(id string) (workerDiskState, error) {
+	if strings.ContainsAny(id, "/\\") || id == "" {
+		return workerDiskState{}, sshError(CodeWorkerUnavailable, "invalid session id", 3, nil)
+	}
+	b, err := os.ReadFile(m.statePath(id))
+	if err != nil {
+		return workerDiskState{}, sshError(CodeWorkerUnavailable, "worker is unavailable", 3, err)
+	}
+	var s workerDiskState
+	if json.Unmarshal(b, &s) != nil {
+		return workerDiskState{}, sshError(CodeWorkerUnavailable, "corrupt worker metadata", 3, nil)
+	}
+	return s, nil
+}
+func (m *RuntimeManager) find(profile string) (workerDiskState, bool) {
+	paths, _ := filepath.Glob(filepath.Join(m.Runtime, "*.json"))
+	for _, path := range paths {
+		b, _ := os.ReadFile(path)
+		var s workerDiskState
+		if json.Unmarshal(b, &s) == nil && s.Profile == profile && s.Status != StatusStopped {
+			return s, true
+		}
+	}
+	return workerDiskState{}, false
+}
+func (m *RuntimeManager) ping(ctx context.Context, s workerDiskState) (State, error) {
+	raw, err := m.callWithToken(ctx, s, IPCRequest{Method: "ping"})
+	if err != nil {
+		return State{}, err
+	}
+	var out State
+	if err = json.Unmarshal(raw, &out); err != nil {
+		return State{}, err
+	}
+	return out, nil
+}
+func (m *RuntimeManager) call(ctx context.Context, id string, req IPCRequest) (json.RawMessage, error) {
+	s, err := m.lookup(id)
+	if err != nil {
+		return nil, err
+	}
+	return m.callWithToken(ctx, s, req)
+}
+func (m *RuntimeManager) callWithToken(ctx context.Context, s workerDiskState, req IPCRequest) (json.RawMessage, error) {
+	token, err := os.ReadFile(m.tokenPath(s.ID))
+	if err != nil {
+		return nil, sshError(CodeWorkerUnavailable, "worker token is unavailable", 3, err)
+	}
+	req.Version = 1
+	req.ID = randomID()
+	req.Token = string(token)
+	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", s.Endpoint)
+	if err != nil {
+		return nil, sshError(CodeWorkerUnavailable, "cannot connect to SSH worker", 3, err)
+	}
+	defer conn.Close()
+	if err = WriteFrame(conn, req); err != nil {
+		return nil, err
+	}
+	var response IPCResponse
+	if err = ReadFrame(conn, &response); err != nil {
+		return nil, err
+	}
+	if response.ID != req.ID || response.Version != 1 {
+		return nil, sshError(CodeWorkerUnavailable, "invalid worker response", 3, nil)
+	}
+	if response.Error != nil {
+		return nil, response.Error
+	}
+	return response.Data, nil
+}
+func (m *RuntimeManager) writeState(s workerDiskState, token string) error {
+	data, _ := json.Marshal(s)
+	tmp, err := os.CreateTemp(m.Runtime, ".ssh-state-")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	_ = tmp.Chmod(0600)
+	if _, err = tmp.Write(data); err == nil {
+		err = tmp.Close()
+	} else {
+		_ = tmp.Close()
+	}
+	if err != nil {
+		return err
+	}
+	if err = os.Rename(name, m.statePath(s.ID)); err != nil {
+		return err
+	}
+	return os.WriteFile(m.tokenPath(s.ID), []byte(token), 0600)
+}
+func (m *RuntimeManager) cleanup(s workerDiskState) {
+	_ = os.Remove(m.statePath(s.ID))
+	_ = os.Remove(m.tokenPath(s.ID))
+	_ = os.Remove(s.Endpoint)
+}
+func deadlineOr(ctx context.Context, fallback time.Time) time.Time {
+	if d, ok := ctx.Deadline(); ok {
+		return d
+	}
+	return fallback
+}
+func killRuntime(pid int) error {
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return err
+	}
+	return p.Kill()
+}
+
+type workerRuntime struct {
+	State    workerDiskState
+	Token    string
+	Conn     Connection
+	Runtime  string
+	LastUsed time.Time
+	Active   int
+	Attached bool
+	Draining bool
+	Mu       sync.Mutex
+	Listener net.Listener
+	Idle     time.Duration
+}
+
+func RunWorker(ctx context.Context, r io.Reader) error {
+	var boot workerBootstrap
+	if err := json.NewDecoder(io.LimitReader(r, MaxIPCFrame)).Decode(&boot); err != nil {
+		return sshError(CodeWorkerUnavailable, "invalid worker bootstrap", 3, err)
+	}
+	conn, err := (NativeConnector{}).Connect(ctx, boot.Profile, boot.Credential)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_ = os.Remove(boot.Endpoint)
+	listener, err := net.Listen("unix", boot.Endpoint)
+	if err != nil {
+		return sshError(CodeWorkerUnavailable, "cannot create worker endpoint", 3, err)
+	}
+	defer listener.Close()
+	_ = os.Chmod(boot.Endpoint, 0600)
+	runtime := &workerRuntime{State: workerDiskState{State: State{ID: boot.ID, Profile: boot.Name, PID: os.Getpid(), Status: StatusReady, StartedAt: time.Now(), LastUsedAt: time.Now(), Forwardings: append([]Forwarding(nil), boot.Profile.Forwardings...)}, Endpoint: boot.Endpoint}, Token: boot.Token, Conn: conn, Runtime: boot.Runtime, LastUsed: time.Now(), Listener: listener, Idle: boot.Profile.IdleTimeout}
+	runtime.expireAt()
+	if err := runtime.save(); err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	defer close(done)
+	defer func() {
+		_ = os.Remove(filepath.Join(boot.Runtime, boot.ID+".json"))
+		_ = os.Remove(filepath.Join(boot.Runtime, boot.ID+".token"))
+		_ = os.Remove(boot.Endpoint)
+	}()
+	go func() { <-ctx.Done(); _ = listener.Close() }()
+	go runtime.reaper(ctx, boot.Profile.IdleTimeout, done)
+	for {
+		client, err := listener.Accept()
+		if err != nil {
+			break
+		}
+		go runtime.handle(ctx, client)
+	}
+	return nil
+}
+func profileName(p Profile) string            { return p.User + "@" + p.Host }
+func (b workerBootstrap) ProfileName() string { return profileName(b.Profile) }
+func (w *workerRuntime) save() error {
+	data, _ := json.Marshal(w.State)
+	tmp, err := os.CreateTemp(w.Runtime, ".ssh-state-")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	_ = tmp.Chmod(0600)
+	if _, err = tmp.Write(data); err == nil {
+		err = tmp.Close()
+	} else {
+		_ = tmp.Close()
+	}
+	return os.Rename(name, filepath.Join(w.Runtime, w.State.ID+".json"))
+}
+func (w *workerRuntime) handle(ctx context.Context, c net.Conn) {
+	defer c.Close()
+	var req IPCRequest
+	if ReadFrame(c, &req) != nil || req.Version != 1 || req.Token != w.Token {
+		return
+	}
+	res := IPCResponse{Version: 1, ID: req.ID}
+	w.Mu.Lock()
+	defer w.Mu.Unlock()
+	switch req.Method {
+	case "ping":
+		res.Data, _ = json.Marshal(w.State.State)
+	case "attach":
+		w.Attached = true
+		w.State.Attached = true
+		w.State.Status = StatusAttached
+		w.State.ExpiresAt = nil
+		_ = w.save()
+		res.Data, _ = json.Marshal(w.State.State)
+	case "detach":
+		w.Attached = false
+		w.State.Attached = false
+		w.State.Status = StatusDetached
+		w.LastUsed = time.Now()
+		w.State.LastUsedAt = w.LastUsed
+		w.expireAt()
+		_ = w.save()
+		res.Data, _ = json.Marshal(w.State.State)
+	case "exec":
+		if w.Draining {
+			res.Error = sshError(CodeSessionBusy, "worker is draining", 3, nil)
+			break
+		}
+		w.Active++
+		w.State.ActiveExecs = w.Active
+		_ = w.save()
+		w.Mu.Unlock()
+		out, err := w.Conn.Exec(ctx, req.Command)
+		w.Mu.Lock()
+		w.Active--
+		w.State.ActiveExecs = w.Active
+		w.LastUsed = time.Now()
+		w.State.LastUsedAt = w.LastUsed
+		w.expireAt()
+		_ = w.save()
+		if err != nil {
+			if e, ok := err.(*Error); ok {
+				res.Error = e
+			} else {
+				res.Error = sshError(CodeExecUnknown, "SSH command outcome is unknown", 3, err)
+			}
+		} else {
+			res.Data, _ = json.Marshal(out)
+		}
+	case "drain":
+		if w.Active > 0 {
+			res.Error = sshError(CodeSessionBusy, "active exec did not finish", 3, nil)
+		} else {
+			w.Draining = true
+			w.State.Status = StatusDraining
+			_ = w.save()
+			res.Data, _ = json.Marshal(w.State.State)
+		}
+	case "stop", "kill":
+		w.Draining = true
+		w.State.Status = StatusDraining
+		_ = w.save()
+		res.Data = []byte(`{}`)
+		go func() { _ = w.Conn.Close(); _ = w.Listener.Close() }()
+	default:
+		res.Error = sshError(CodeWorkerUnavailable, "unknown worker method", 3, nil)
+	}
+	_ = WriteFrame(c, res)
+}
+func (w *workerRuntime) expireAt() {
+	if w.State.Attached || w.Active > 0 || len(w.State.Forwardings) > 0 || w.State.Status == StatusDraining {
+		w.State.ExpiresAt = nil
+		return
+	}
+	if d := w.idle(); d > 0 {
+		t := w.LastUsed.Add(d)
+		w.State.ExpiresAt = &t
+	}
+}
+func (w *workerRuntime) idle() time.Duration { return w.Idle }
+func (w *workerRuntime) reaper(ctx context.Context, idle time.Duration, done <-chan struct{}) {
+	if idle == 0 {
+		return
+	}
+	if idle < 0 {
+		idle = DefaultIdle
+	}
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-done:
+			return
+		case now := <-ticker.C:
+			w.Mu.Lock()
+			expired := !w.Attached && w.Active == 0 && len(w.State.Forwardings) == 0 && w.State.ExpiresAt != nil && !now.Before(*w.State.ExpiresAt)
+			w.Mu.Unlock()
+			if expired {
+				_ = w.Conn.Close()
+				_ = w.Listener.Close()
+				return
+			}
+		}
+	}
+}
