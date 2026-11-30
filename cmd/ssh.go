@@ -199,11 +199,21 @@ func newSSHCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		result, err := manager(cfg).ExecArgs(cmd.Context(), args[0], args[1:])
+		commandArgs := args[1:]
+		if len(commandArgs) > 0 && commandArgs[0] == "--" {
+			commandArgs = commandArgs[1:]
+		}
+		result, err := manager(cfg).ExecArgs(cmd.Context(), args[0], commandArgs)
 		if err != nil {
 			return err
 		}
-		return output(cmd, result)
+		if err = output(cmd, result); err != nil {
+			return err
+		}
+		if result.ExitCode != 0 {
+			return &sshclient.Error{Code: sshclient.CodeExecUnknown, Message: fmt.Sprintf("remote command exited with status %d", result.ExitCode), Exit: result.ExitCode}
+		}
+		return nil
 	}}
 	root.AddCommand(execCmd)
 

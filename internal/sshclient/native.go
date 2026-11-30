@@ -77,7 +77,11 @@ func (c NativeConnector) Connect(ctx context.Context, p Profile, credential Cred
 		if errors.Is(err, errHostKeyRejected) || strings.Contains(strings.ToLower(err.Error()), "host key") {
 			return nil, sshError(CodeHostKeyRejected, "SSH host key was rejected", 3, err)
 		}
-		if strings.Contains(strings.ToLower(err.Error()), "unable to authenticate") {
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "agent") && (strings.Contains(lower, "denied") || strings.Contains(lower, "refused") || strings.Contains(lower, "failed")) {
+			return nil, sshError(CodeCredentialDenied, "SSH agent denied the signature", 3, err)
+		}
+		if strings.Contains(lower, "unable to authenticate") {
 			return nil, sshError(CodeAuthFailed, "SSH authentication failed", 3, err)
 		}
 		return nil, sshError(CodeConnectFailed, "SSH handshake failed", 3, err)

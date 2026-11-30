@@ -500,6 +500,11 @@ func (m *RuntimeManager) callWithToken(ctx context.Context, s workerDiskState, r
 		return nil, sshError(CodeWorkerUnavailable, "cannot connect to SSH worker", 3, err)
 	}
 	defer conn.Close()
+	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopClose()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
 	if err = WriteFrame(conn, req); err != nil {
 		return nil, err
 	}
@@ -725,7 +730,12 @@ func (w *workerRuntime) handle(ctx context.Context, c net.Conn) {
 		w.State.ActiveExecs = w.Active
 		_ = w.save()
 		w.Mu.Unlock()
-		out, err := w.Conn.Exec(ctx, req.Command)
+		execCtx := ctx
+		cancel := func() {}
+		if req.Timeout > 0 {
+			execCtx, cancel = context.WithTimeout(ctx, time.Duration(req.Timeout))
+		}
+		out, err := w.Conn.Exec(execCtx, req.Command)
 		w.Mu.Lock()
 		w.Active--
 		w.State.ActiveExecs = w.Active
@@ -734,7 +744,11 @@ func (w *workerRuntime) handle(ctx context.Context, c net.Conn) {
 		w.expireAt()
 		_ = w.save()
 		if err != nil {
-			if e, ok := err.(*Error); ok {
+			if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+				res.Error = sshError(CodeTimeout, "SSH command timed out", 124, execCtx.Err())
+			} else if errors.Is(execCtx.Err(), context.Canceled) {
+				res.Error = sshError(CodeCancelled, "SSH command was cancelled", 130, execCtx.Err())
+			} else if e, ok := err.(*Error); ok {
 				res.Error = e
 			} else {
 				res.Error = sshError(CodeExecUnknown, "SSH command outcome is unknown", 3, err)
@@ -742,6 +756,7 @@ func (w *workerRuntime) handle(ctx context.Context, c net.Conn) {
 		} else {
 			res.Data, _ = json.Marshal(out)
 		}
+		cancel()
 	case "drain":
 		w.Draining = true
 		w.State.Status = StatusDraining
@@ -833,6 +848,16 @@ func (w *workerRuntime) handleAttach(ctx context.Context, c net.Conn, req IPCReq
 		size.Rows = 24
 	}
 	w.Mu.Lock()
+	if w.State.Status == StatusLost {
+		w.Mu.Unlock()
+		_ = WriteFrame(c, IPCResponse{Version: 1, ID: req.ID, Error: sshError(CodeSessionLost, "session is lost", 3, nil)})
+		return
+	}
+	if w.Draining || w.State.Status == StatusDraining {
+		w.Mu.Unlock()
+		_ = WriteFrame(c, IPCResponse{Version: 1, ID: req.ID, Error: sshError(CodeSessionBusy, "worker is draining", 3, nil)})
+		return
+	}
 	if w.Attached {
 		res := IPCResponse{Version: 1, ID: req.ID, Error: sshError(CodeSessionAttached, "session is already attached", 3, nil)}
 		_ = WriteFrame(c, res)

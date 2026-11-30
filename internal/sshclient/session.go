@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -250,7 +251,11 @@ func (m *Manager) Exec(ctx context.Context, id, command string) (ExecResult, err
 		if execCtx.Err() != nil {
 			return ExecResult{}, classify(execCtx.Err())
 		}
-		return ExecResult{}, classify(err)
+		var typed *Error
+		if errors.As(err, &typed) {
+			return ExecResult{}, typed
+		}
+		return ExecResult{}, sshError(CodeExecUnknown, "SSH command outcome is unknown", 3, err)
 	}
 	return result, nil
 }
@@ -477,6 +482,9 @@ func (m *Manager) persist(s *Session) error {
 		return nil
 	}
 	if err := os.MkdirAll(m.runtime, 0700); err != nil {
+		return err
+	}
+	if err := os.Chmod(m.runtime, 0700); err != nil {
 		return err
 	}
 	s.mu.Lock()
