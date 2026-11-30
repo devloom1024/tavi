@@ -34,7 +34,7 @@ func NewProvider() (Provider, error) {
 	}
 	dir := os.Getenv("TAVI_MCP_RUNTIME_DIR")
 	if dir == "" {
-		dir = filepath.Join(runtimeBase(), "tavi-mcp-"+digest(home)[:12])
+		dir = filepath.Join(defaultRuntimeBase(), "tavi-mcp-"+digest(home)[:12])
 	}
 	dir, e = filepath.Abs(dir)
 	if e != nil {

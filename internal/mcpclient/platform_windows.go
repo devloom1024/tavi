@@ -202,3 +202,13 @@ func processAlive(pid int) bool {
 func interruptWorker(c *exec.Cmd) { c.Process.Kill() }
 
 func runtimeBase() string { return os.TempDir() }
+
+func defaultRuntimeBase() string {
+	dir := os.Getenv("XDG_RUNTIME_DIR")
+	if filepath.IsAbs(dir) {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			return dir
+		}
+	}
+	return runtimeBase()
+}

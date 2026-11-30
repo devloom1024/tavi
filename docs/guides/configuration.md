@@ -2,17 +2,22 @@
 
 ## 配置文件
 
+XDG 基础目录规范为配置、数据、缓存、持久状态和会话运行文件指定了不同的位置。Tavi 在 Windows、macOS 和 Linux 上使用这套目录约定。用户配置目录为 `$XDG_CONFIG_HOME/tavi`。变量未设置、为空或为相对路径时，使用 `~/.config/tavi`。Windows 的 `~` 对应 `%USERPROFILE%`。[XDG 基础目录规范](https://specifications.freedesktop.org/basedir/0.8/#basics)
+
 | 配置 | 项目级路径 | 用户级路径 |
 | --- | --- | --- |
-| [JDK/Maven 工具链](maven.md#配置文件) | `.tavi/configs/config.toolchain.toml` | `~/.tavi/configs/config.toolchain.toml` |
-| [Maven 执行设置](maven.md#配置文件) | `.tavi/configs/config.mvn.toml` | `~/.tavi/configs/config.mvn.toml` |
-| [MCP Server](mcp.md#配置文件) | `.tavi/configs/config.mcp.json` | `~/.tavi/configs/config.mcp.json` |
-| [编辑器启动器](editors.md#定位和保存启动器) | 仅用户级 | `~/.tavi/configs/config.open.toml` |
+| [JDK/Maven 工具链](maven.md#配置文件) | `.tavi/configs/config.toolchain.toml` | `$XDG_CONFIG_HOME/tavi/config.toolchain.toml` |
+| [Maven 执行设置](maven.md#配置文件) | `.tavi/configs/config.mvn.toml` | `$XDG_CONFIG_HOME/tavi/config.mvn.toml` |
+| [MCP Server](mcp.md#配置文件) | `.tavi/configs/config.mcp.json` | `$XDG_CONFIG_HOME/tavi/config.mcp.json` |
+| [编辑器启动器](editors.md#定位和保存启动器) | 仅用户级 | `$XDG_CONFIG_HOME/tavi/config.open.toml` |
+
+用户文件缺失时，按 `XDG_CONFIG_DIRS` 的顺序查找各目录的 `tavi/` 子目录，并使用找到的第一份文件。macOS 和 Linux 用冒号分隔目录，变量为空时默认为 `/etc/xdg`。Windows 用分号分隔目录，变量为空时跳过系统目录。无论平台都只采用绝对路径。工具链初始化和编辑器保存写入用户目录。
+
+项目配置仍按各工具的项目查找规则定位。MCP 还可以显式选择配置文件。[Maven 配置查找](maven.md#配置文件) · [MCP 配置查找](mcp.md#配置文件)
 
 ## 查看配置
 
-
-在项目或模块目录执行 `tavi config`，可以查看 Maven、MCP、编辑器和工具链选中的配置文件，包括缺失和旧路径回退的情况。某一项读取失败时，总览仍会显示其余项，并以非零状态退出。查询只读取本地信息，无需启动 Maven、编辑器或 MCP Server。
+在项目或模块目录执行 `tavi config`，可以查看 Maven、MCP、编辑器和工具链选中的配置文件，并标记缺失的配置。某一项读取失败时，总览仍会显示其余项，并以非零状态退出。查询只读取本地信息，无需启动 Maven、编辑器或 MCP Server。
 
 | 命令 | 显示内容 |
 | --- | --- |

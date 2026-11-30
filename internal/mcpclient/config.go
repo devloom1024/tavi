@@ -64,8 +64,8 @@ func LoadConfig(explicit, dir, home string) (*Config, error) {
 }
 
 type configFile struct {
-	path, source    string
-	legacy, missing bool
+	path, source string
+	missing      bool
 }
 
 func loadConfig(explicit, dir, home string) (*Config, configFile, error) {
@@ -84,7 +84,7 @@ func loadConfig(explicit, dir, home string) (*Config, configFile, error) {
 	}
 	automatic := file.path == ""
 	if automatic {
-		file, err = defaultConfigPath(dir, project, home)
+		file, err = defaultConfigPath(dir, home)
 		if err != nil {
 			return nil, file, failure("CONFIG_PATH", err.Error(), 2)
 		}
@@ -126,22 +126,12 @@ func loadConfig(explicit, dir, home string) (*Config, configFile, error) {
 	return &cfg, file, nil
 }
 
-func defaultConfigPath(dir, project, home string) (configFile, error) {
+func defaultConfigPath(dir, home string) (configFile, error) {
 	if path, _, err := config.FindProject(dir, home, config.MCPFile); path != "" || err != nil {
 		return configFile{path: path, source: "project"}, err
 	}
-	for p := dir; ; p = filepath.Dir(p) {
-		path := filepath.Join(p, "mcp_servers.json")
-		if exists, err := config.Exists(path); exists || err != nil {
-			return configFile{path: path, source: "project", legacy: true}, err
-		}
-		if p == project {
-			break
-		}
-	}
-	primary := config.Path(home, config.MCPFile)
-	path, err := config.FirstExisting(primary, filepath.Join(home, ".tavi", "mcp_servers.json"))
-	return configFile{path: path, source: "user", legacy: path != primary}, err
+	path, err := config.UserConfig(home, config.MCPFile)
+	return configFile{path: path, source: "user"}, err
 }
 func (c *Config) Names() []string {
 	names := make([]string, 0, len(c.Servers))

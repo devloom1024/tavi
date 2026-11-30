@@ -18,7 +18,7 @@ macOS 和 Linux
 bash ./run.sh install
 ```
 
-Windows 默认安装到 `%LOCALAPPDATA%\Tavi\bin`，macOS 和 Linux 默认安装到 `~/.local/bin`。按脚本提示将安装目录加入 `PATH`，再运行 `tavi --help` 确认能够看到命令列表。自定义目录和 `PATH` 排查见[安装指南](docs/guides/installation.md)。
+各平台默认安装到用户主目录的 `.local/bin`。按脚本提示将安装目录加入 `PATH`，再运行 `tavi --help` 确认能够看到命令列表。自定义目录和 `PATH` 排查见[安装指南](docs/guides/installation.md)。
 
 ## 快速开始
 
@@ -55,5 +55,5 @@ tavi open vscode .
 ## 配置排查与文档
 
 - 用 `tavi config` 查看当前目录实际选中的配置及来源。[配置与诊断](docs/guides/configuration.md)
-- 从 jmvn 或 jtools 升级时，核对命令、配置和环境变量的变化。[迁移指南](docs/guides/migration.md)
+- 从 jmvn 或 jtools 升级时，按新路径配置 Tavi。[迁移指南](docs/guides/migration.md)
 - 按任务查阅 [Tavi 使用指南](docs/guides/index.md)。维护者参阅 [Tavi 技术方案](docs/designs/tavi-technical-design.md)。

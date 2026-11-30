@@ -11,9 +11,9 @@ tavi toolchain info            # 显示工具链解析结果和来源
 tavi toolchain list            # 列出用户级注册的 JDK 和 Maven
 ```
 
-`toolchain init` 只写入 `config.toolchain.toml`。用户级初始化会询问版本和安装路径，两项须同时填写或同时留空。项目级只询问版本。该作用域已有工具链文件或正在使用旧工具链字段时，初始化会在提示输入前报告文件路径并退出。仅有 Maven 执行设置时，仍可单独初始化工具链。
+`toolchain init` 只写入 `config.toolchain.toml`。用户级初始化会询问版本和安装路径，两项须同时填写或同时留空。项目级只询问版本。目标工具链文件已存在时，初始化会在提示输入前报告文件路径并退出。仅有 Maven 执行设置时，仍可单独初始化工具链。
 
-`toolchain info` 显示 JDK、Maven 安装位置、来源及配置文件，仅在回退到旧字段时读取 Maven 文件。`toolchain list` 只读取用户级注册表。用 `tavi --dry-run mvn clean test` 校验安装并预览启动命令，用 `tavi config mvn` 查看 Maven settings。
+`toolchain info` 显示 JDK、Maven 安装位置、来源及配置文件。`toolchain list` 读取用户级注册表，缺失时查找系统默认配置。用 `tavi --dry-run mvn clean test` 校验安装并预览启动命令，用 `tavi config mvn` 查看 Maven settings。
 
 ## 运行与预览
 
@@ -38,7 +38,7 @@ tavi --dry-run mvn clean test
 
 工具链和 Maven 文件分别查找。在 Git 仓库中，从当前目录向上查找最近的目标文件，到最近的 Git 根目录结束；没有 Git 时，到最近的 `.tavi/configs/` 所在目录停止。用户目录不作为项目配置目录。每类配置同时读取一份用户文件，按字段优先级解析。
 
-标准配置路径见[配置总览](configuration.md#配置文件)。旧文件和字段的兼容规则见[迁移工具链与 Maven 配置](migration.md#迁移工具链与-maven-配置)。
+用户及系统配置路径见[配置总览](configuration.md#配置文件)。
 
 ### 项目级配置
 
@@ -60,7 +60,7 @@ local_repo = "./.m2/repository"
 
 ### 用户级配置
 
-`~/.tavi/configs/config.toolchain.toml`
+`$XDG_CONFIG_HOME/tavi/config.toolchain.toml`
 
 ```toml
 [defaults]
@@ -75,7 +75,7 @@ maven = "3.9"
 "3.9" = "D:/mavens/apache-maven-3.9.6"
 ```
 
-`~/.tavi/configs/config.mvn.toml`（可选）
+`$XDG_CONFIG_HOME/tavi/config.mvn.toml`（可选）
 
 ```toml
 [defaults]
@@ -106,12 +106,12 @@ TAVI_LOCAL_REPO=/tmp/m2-repository tavi mvn clean test
 | 字段 | 选择顺序 |
 | --- | --- |
 | JDK | `TAVI_JDK` → 项目 `jdk` → 项目自动检测 → 全局 `defaults.jdk` → `JAVA_HOME` |
-| Maven home | `TAVI_MAVEN` 对应注册路径 → 项目 `maven` 对应注册路径 → `TAVI_MAVEN_HOME` → 工具链用户文件的 `defaults.maven` 对应注册路径 → 旧配置回退的 `defaults.maven_home` → `MAVEN_HOME` → `M2_HOME` |
+| Maven home | `TAVI_MAVEN` 对应注册路径 → 项目 `maven` 对应注册路径 → `TAVI_MAVEN_HOME` → 工具链用户文件的 `defaults.maven` 对应注册路径 → `MAVEN_HOME` → `M2_HOME` |
 | settings | `TAVI_SETTINGS` → 项目 `settings` → 全局 `defaults.settings` |
 | 本地仓库 | `TAVI_LOCAL_REPO` → 项目 `local_repo` → 全局 `defaults.local_repo` |
 
 自动检测依次读取 `.java-version`、`pom.xml` 中的编译版本属性、`.mvn/jdk.config`。检测结果按项目值处理，因此优先于全局默认 JDK。显式或检测得到的 JDK/Maven key 未注册时会报错，不继续回退。
 
-新项目配置中的 `settings` 和 `local_repo` 相对路径以配置所属的项目或模块目录为基准。旧项目配置、用户配置和环境变量中的对应相对路径以调用目录为基准。JDK 自动检测和 Maven 执行也使用调用目录。
+项目配置中的 `settings` 和 `local_repo` 相对路径以配置所属的项目或模块目录为基准。用户配置和环境变量中的对应相对路径以调用目录为基准。JDK 自动检测和 Maven 执行也使用调用目录。
 
 `tavi toolchain info` 显示工具链位置、来源和文件路径，自动检测 JDK 标为 `detected`。配置明细与诊断入口见 [查看配置](configuration.md#查看配置)。

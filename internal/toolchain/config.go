@@ -19,8 +19,6 @@ type Project struct {
 type Defaults struct {
 	JDK   string `toml:"jdk"`
 	Maven string `toml:"maven"`
-	// MavenHome is populated only by the legacy configuration adapter.
-	MavenHome string `toml:"-"`
 }
 
 type Global struct {
@@ -37,13 +35,10 @@ type Context struct {
 	DetectionPath           string
 }
 
-// Loader is independent of Maven execution settings. Legacy readers are used
-// only when a toolchain file is absent in that scope.
+// Loader reads toolchain files independently of Maven execution settings.
 type Loader struct {
-	LoadLegacyGlobal  func(string) (config.GlobalConfig, error)
-	LoadLegacyProject func(string) (config.ProjectConfig, error)
-	DetectJDK         func(string) string
-	DetectJDKSource   func(string) (string, string)
+	DetectJDK       func(string) string
+	DetectJDKSource func(string) (string, string)
 }
 
 func decode(path string, v any) error {
@@ -58,7 +53,10 @@ func decode(path string, v any) error {
 }
 
 func (l Loader) LoadGlobal(home string) (Global, string, error) {
-	path := config.Path(home, config.ToolchainFile)
+	path, err := config.UserConfig(home, config.ToolchainFile)
+	if err != nil {
+		return Global{}, path, err
+	}
 	if exists, err := config.Exists(path); err != nil {
 		return Global{}, path, err
 	} else if exists {
@@ -66,23 +64,7 @@ func (l Loader) LoadGlobal(home string) (Global, string, error) {
 		err := decode(path, &g)
 		return g, path, err
 	}
-	legacy, err := config.FirstExisting(config.GlobalPath(home), config.LegacyGlobalPath(home))
-	if err != nil {
-		return Global{}, path, err
-	}
-	read := l.LoadLegacyGlobal
-	if read == nil {
-		read = config.LoadGlobal
-	}
-	g, err := read(legacy)
-	if config.IsNotExist(err) {
-		err = nil
-	}
-	// Report the new path when no legacy file exists.
-	if exists, _ := config.Exists(legacy); exists {
-		path = legacy
-	}
-	return Global{Defaults: Defaults{JDK: g.Defaults.JDK, Maven: g.Defaults.Maven, MavenHome: g.Defaults.MavenHome}, JDKs: g.JDKs, Mavens: g.Mavens}, path, err
+	return Global{}, path, nil
 }
 
 func (l Loader) Load(dir, home string, env map[string]string) (Context, error) {
@@ -101,24 +83,8 @@ func (l Loader) Load(dir, home string, env map[string]string) (Context, error) {
 		if err = decode(path, &c.Project); err != nil {
 			return c, err
 		}
-	} else {
-		legacy, _, err := config.MavenProjectPath(dir, home)
-		if err != nil {
-			return c, err
-		}
-		read := l.LoadLegacyProject
-		if read == nil {
-			read = config.LoadProject
-		}
-		p, err := read(legacy)
-		if err != nil && !config.IsNotExist(err) {
-			return c, err
-		}
-		c.Project = Project{JDK: p.JDK, Maven: p.Maven}
+	} else if !config.IsHome(dir, home) {
 		c.ProjectPath = config.Path(dir, config.ToolchainFile)
-		if exists, _ := config.Exists(legacy); exists {
-			c.ProjectPath = legacy
-		}
 	}
 	if c.Project.JDK == "" && env["TAVI_JDK"] == "" {
 		if l.DetectJDK != nil {
@@ -157,19 +123,6 @@ func RenderGlobal(g Global) (string, error) {
 		return "", err
 	}
 	return b.String(), nil
-}
-
-// HasLegacySelection prevents init from masking a still-active configuration.
-func HasLegacySelection(path string, global bool) (bool, error) {
-	if exists, err := config.Exists(path); err != nil || !exists {
-		return false, err
-	}
-	if global {
-		g, err := config.LoadGlobal(path)
-		return g.Defaults.JDK != "" || g.Defaults.Maven != "" || g.Defaults.MavenHome != "" || len(g.JDKs) > 0 || len(g.Mavens) > 0, err
-	}
-	p, err := config.LoadProject(path)
-	return p.JDK != "" || p.Maven != "", err
 }
 
 // WriteNew never overwrites a toolchain file, even if init races another writer.

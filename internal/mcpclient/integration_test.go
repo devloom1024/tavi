@@ -16,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"tavi/internal/config"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -113,7 +115,7 @@ func fixture() *mcp.Server {
 func fixtureConfig(t *testing.T, provider Provider, project string, idle string) (*Config, Resolved) {
 	t.Helper()
 	binary, _ := os.Executable()
-	file := filepath.Join(project, "mcp_servers.json")
+	file := config.Path(project, config.MCPFile)
 	b, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{"fixture": ServerConfig{Command: binary, Args: []string{"__mock_stdio"}, Cwd: ".", Env: map[string]string{"MCP_FIXTURE_STARTS": filepath.Join(project, "starts"), "MCP_FIXTURE_CALLS": filepath.Join(project, "calls"), "MCP_FIXTURE_VALUE": "value"}, IdleTimeout: idle}}})
 	put(t, file, string(b))
 	cfg, e := LoadConfig(file, project, t.TempDir())
@@ -642,7 +644,7 @@ func TestMCPIntegrationStartupCancellationCleansServer(t *testing.T) {
 	cleanupWorkers(t, p, project)
 	binary, _ := os.Executable()
 	pidFile := filepath.Join(project, "pid")
-	config := &Config{Path: filepath.Join(project, "mcp_servers.json"), Project: project, Dir: project, Servers: map[string]json.RawMessage{}}
+	config := &Config{Path: config.Path(project, config.MCPFile), Project: project, Dir: project, Servers: map[string]json.RawMessage{}}
 	raw, _ := json.Marshal(ServerConfig{Command: binary, Args: []string{"__mock_hang"}, Env: map[string]string{"MCP_FIXTURE_PID": pidFile}})
 	config.Servers["hang"] = raw
 	r, e := config.Resolve("hang")

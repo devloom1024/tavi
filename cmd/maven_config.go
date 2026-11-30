@@ -5,7 +5,6 @@ import (
 	"strconv"
 
 	"tavi/internal/application"
-	"tavi/internal/config"
 	"tavi/internal/configview"
 	"tavi/internal/tools/maven"
 )
@@ -38,11 +37,11 @@ func inspectMaven(detail bool) (configview.Report, error) {
 		}
 	}
 	path, args, jvmErr := maven.ReadJVMConfig(ctx.Dir)
-	report.File(".mvn/jvm.config", path, "", false)
+	report.File(".mvn/jvm.config", path, "")
 	if args != nil {
 		report.Add("JVM argument count", strconv.Itoa(len(args)), "")
 	}
-	report.File(".mvn/maven.config candidate", filepath.Join(ctx.Dir, ".mvn", "maven.config"), "", false)
+	report.File(".mvn/maven.config candidate", filepath.Join(ctx.Dir, ".mvn", "maven.config"), "")
 	if err != nil {
 		report.Warn(jvmErr)
 		return report, err
@@ -51,8 +50,8 @@ func inspectMaven(detail bool) (configview.Report, error) {
 }
 
 func addMavenFiles(report *configview.Report, ctx application.Context) {
-	report.File("User Maven config", ctx.GlobalPath, "", filepath.Base(ctx.GlobalPath) != config.MavenFile)
-	report.File("Project Maven config", ctx.ProjectPath, "", filepath.Base(ctx.ProjectPath) != config.MavenFile)
+	report.File("User Maven config", ctx.GlobalPath, "")
+	report.File("Project Maven config", ctx.ProjectPath, "")
 }
 
 func addMavenSetting(report *configview.Report, ctx application.Context, label, value, scope, key, env string) {

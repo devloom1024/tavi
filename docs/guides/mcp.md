@@ -54,9 +54,9 @@ tavi mcp call local tool_name --args-file request.json
 1. `tavi mcp --config <path> ...`（简写 `-c`）
 2. `TAVI_MCP_CONFIG` 环境变量
 3. 最近的项目或模块配置 `.tavi/configs/config.mcp.json`
-4. 用户配置 `~/.tavi/configs/config.mcp.json`
+4. 用户和系统配置中的 `config.mcp.json`。[XDG 配置路径](configuration.md#配置文件)
 
-项目配置从当前目录向上查找，在最近的 Git 根目录停止并包含根目录本身。没有 Git 时，到最近的 `.tavi/configs/` 所在目录为止。缺少新项目文件时，按旧规则查找 `mcp_servers.json`，范围是当前目录到 Git 根目录，非 Git 目录只检查当前目录。用户级新文件缺失时读取 `~/.tavi/mcp_servers.json`。每次调用只使用选中的一份配置。显式路径不存在或选中的配置无法读取或解析时会报告文件路径。
+项目配置从当前目录向上查找，在最近的 Git 根目录停止并包含根目录本身。没有 Git 时，到最近的 `.tavi/configs/` 所在目录为止。每次调用只使用选中的一份配置。显式路径不存在或选中的配置无法读取或解析时会报告文件路径。
 
 每个 Server 必须且只能指定 `command` 或 `url`。只在访问某 Server 时展开和验证它的环境变量引用，另一个 Server 缺少变量不会阻止指定调用；全量发现则逐个记录失败。
 
@@ -66,7 +66,7 @@ tavi mcp call local tool_name --args-file request.json
 
 支持 `command`、`args`、`env`、`cwd`。command 和 args 分开配置，不把完整 shell 命令放入 command。env 覆盖继承的环境；`${NAME}` 在读取选中 Server 时展开，未设置的变量报错。
 
-新项目配置中的相对 `cwd` 以配置所属的项目或模块目录为基准。旧文件、用户文件和其他显式文件中的相对 `cwd` 仍以文件所在目录为基准。省略 `cwd` 时使用调用目录。Server 按有效工作目录解释参数中的相对路径。裸 `command` 按 Server 的 `PATH` 查找。macOS 和 Linux 上，stdio Server 的 `PWD` 默认取有效工作目录，也可在 Server 的 `env` 中显式覆盖。
+项目配置中的相对 `cwd` 以配置所属的项目或模块目录为基准。用户文件、系统文件和其他显式文件中的相对 `cwd` 以文件所在目录为基准。省略 `cwd` 时使用调用目录。Server 按有效工作目录解释参数中的相对路径。裸 `command` 按 Server 的 `PATH` 查找。macOS 和 Linux 上，stdio Server 的 `PWD` 默认取有效工作目录，也可在 Server 的 `env` 中显式覆盖。
 
 Windows 支持常见 `.cmd` / `.bat` 启动器，但参数或脚本路径包含双引号、百分号或换行时会拒绝启动，因为 cmd 无法透明传递这些值。此时直接配置 `node.exe` / `python.exe` 和脚本参数。
 
@@ -90,10 +90,6 @@ Windows 支持常见 `.cmd` / `.bat` 启动器，但参数或脚本路径包含�
 ```
 
 匹配区分大小写，仅支持 `*`、`?` 和普通字符。disabledTools 优先；规则同时用于列表、Schema 查询和真实调用。空的 allowedTools 表示未限制。
-
-### 迁移旧版 MCP 配置
-
-迁移时将 `mcp_servers.json` 复制到同一作用域的新路径并保留原件。用户级文件如有相对 `cwd`，需按新文件所在的 `configs/` 目录调整。
 
 ## 命令与选项
 
@@ -215,7 +211,7 @@ tavi mcp stop local
 
 若需要跨调用保留状态，应在后续命令中保持相同的连接配置，包括 idle-timeout。也可以把 idleTimeout 写入 Server 配置，避免每次传递覆盖选项。服务自身的 handle/token 仍有自己的生命周期，客户端不承诺永久保存业务状态。
 
-stdio 回收关闭输入流、等待退出，必要时清理自有进程树；HTTP 只关闭客户端连接，不停止远程服务。Windows 使用命名管道和 Job Object，macOS/Linux 使用 Unix socket 和进程组。状态文件存放在私有临时目录；可用 `TAVI_MCP_RUNTIME_DIR` 指定短的本地目录。Unix socket 路径受系统长度限制。
+stdio 回收关闭输入流、等待退出，必要时清理自有进程树；HTTP 只关闭客户端连接，不停止远程服务。Windows 使用命名管道和 Job Object，macOS/Linux 使用 Unix socket 和进程组。`TAVI_MCP_RUNTIME_DIR` 可直接指定运行时目录。否则 Tavi 优先在有效的 `XDG_RUNTIME_DIR` 下创建私有子目录，变量缺失或无效时使用系统临时目录。macOS 和 Linux 要求 XDG 目录为当前用户所有、权限为 `0700`，Windows 要求目录为有效的绝对路径，并限制 Tavi 子目录的访问权限。Unix socket 路径受系统长度限制。
 
 工具调用发出后不会自动重放。遇到响应丢失返回 CALL_OUTCOME_UNKNOWN；超时和取消也可能已在远端产生效果，不能据此认定工具没有执行。Server 退出时 worker 回收，之后的新请求可建立新连接。
 

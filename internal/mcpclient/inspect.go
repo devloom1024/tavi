@@ -8,7 +8,7 @@ import (
 func InspectConfig(explicit, dir, home, name string, detail bool) (configview.Report, error) {
 	var report configview.Report
 	cfg, file, err := loadConfig(explicit, dir, home)
-	report.File("MCP config", file.path, file.source, file.legacy)
+	report.File("MCP config", file.path, file.source)
 	if file.missing && name == "" {
 		return report, nil
 	}

@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"tavi/internal/config"
 )
 
 func TestStandardConfigPrefersProjectScopeAndUsesModuleCwd(t *testing.T) {
@@ -18,13 +20,11 @@ func TestStandardConfigPrefersProjectScopeAndUsesModuleCwd(t *testing.T) {
 	if err := os.MkdirAll(cwd, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	homePath := filepath.Join(home, ".tavi", "configs", "config.mcp.json")
-	legacyPath := filepath.Join(root, "mcp_servers.json")
+	homePath := config.UserPath(home, config.MCPFile)
 	put(t, homePath, `{"mcpServers":{"user":{"command":"node"}}}`)
-	put(t, legacyPath, `{"mcpServers":{"legacy":{"command":"node"}}}`)
 	cfg, err := LoadConfig("", cwd, home)
-	if err != nil || len(cfg.Names()) != 1 || cfg.Names()[0] != "legacy" {
-		t.Fatalf("legacy project should precede new user config: %#v, %v", cfg, err)
+	if err != nil || len(cfg.Names()) != 1 || cfg.Names()[0] != "user" {
+		t.Fatalf("expected user configuration without a project file: %#v, %v", cfg, err)
 	}
 	modulePath := filepath.Join(module, ".tavi", "configs", "config.mcp.json")
 	put(t, modulePath, `{"mcpServers":{"module":{"command":"./server","cwd":"./tools"}}}`)
@@ -66,8 +66,8 @@ func TestProjectSelectionAndNoMerge(t *testing.T) {
 	child := filepath.Join(root, "src", "app")
 	os.MkdirAll(child, 0700)
 	os.Mkdir(filepath.Join(root, ".git"), 0700)
-	put(t, filepath.Join(home, ".tavi", "mcp_servers.json"), `{"mcpServers":{"global":{"command":"global"}}}`)
-	put(t, filepath.Join(root, "mcp_servers.json"), `{"mcpServers":{"local":{"command":"node","cwd":"."}}}`)
+	put(t, config.UserPath(home, config.MCPFile), `{"mcpServers":{"global":{"command":"global"}}}`)
+	put(t, config.Path(root, config.MCPFile), `{"mcpServers":{"local":{"command":"node","cwd":"."}}}`)
 	cfg, e := LoadConfig("", child, home)
 	if e != nil {
 		t.Fatal(e)
@@ -82,7 +82,7 @@ func TestProjectSelectionAndNoMerge(t *testing.T) {
 	if r.Server.Cwd != root {
 		t.Fatalf("cwd=%s", r.Server.Cwd)
 	}
-	put(t, filepath.Join(root, "mcp_servers.json"), `broken`)
+	put(t, config.Path(root, config.MCPFile), `broken`)
 	if _, e = LoadConfig("", child, home); e == nil {
 		t.Fatal("invalid project fell back")
 	}
@@ -107,7 +107,7 @@ func TestSelectedServerValidationAndFiltering(t *testing.T) {
 	t.Setenv("TAVI_MCP_CONFIG", "")
 	t.Setenv("MCP_TEST_TOKEN", "value")
 	dir := t.TempDir()
-	put(t, filepath.Join(dir, "mcp_servers.json"), `{"mcpServers":{"good":{"url":"https://example.com/mcp","headers":{"Authorization":"Bearer ${MCP_TEST_TOKEN}"},"allowedTools":["read_*"],"disabledTools":["read_secret"]},"bad":{"command":"${MCP_TEST_MISSING}"}}}`)
+	put(t, config.Path(dir, config.MCPFile), `{"mcpServers":{"good":{"url":"https://example.com/mcp","headers":{"Authorization":"Bearer ${MCP_TEST_TOKEN}"},"allowedTools":["read_*"],"disabledTools":["read_secret"]},"bad":{"command":"${MCP_TEST_MISSING}"}}}`)
 	os.Unsetenv("MCP_TEST_MISSING")
 	cfg, e := LoadConfig("", dir, t.TempDir())
 	if e != nil {
@@ -145,15 +145,17 @@ func TestProjectBoundaryAndUserFallback(t *testing.T) {
 	home := t.TempDir()
 	os.MkdirAll(child, 0700)
 	os.Mkdir(filepath.Join(root, ".git"), 0700)
-	put(t, filepath.Join(outer, "mcp_servers.json"), `{"mcpServers":{"outside":{"command":"outside"}}}`)
-	put(t, filepath.Join(home, ".tavi", "mcp_servers.json"), `{"mcpServers":{"user":{"command":"user"}}}`)
+	put(t, config.Path(outer, config.MCPFile), `{"mcpServers":{"outside":{"command":"outside"}}}`)
+	put(t, config.UserPath(home, config.MCPFile), `{"mcpServers":{"user":{"command":"user"}}}`)
 	c, e := LoadConfig("", child, home)
 	if e != nil || c.Names()[0] != "user" {
 		t.Fatal(c, e)
 	}
-	// Without a Git root, do not inherit a random ancestor's configuration.
+	// Outside Git, the nearest .tavi/configs directory marks the project boundary.
 	standalone := filepath.Join(outer, "plain")
-	os.Mkdir(standalone, 0700)
+	if err := os.MkdirAll(filepath.Dir(config.Path(standalone, config.MCPFile)), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	c, e = LoadConfig("", standalone, home)
 	if e != nil || c.Names()[0] != "user" {
 		t.Fatal(c, e)

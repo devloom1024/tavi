@@ -63,8 +63,8 @@ func TestConfigMavenReportsSourcesWithoutLaunching(t *testing.T) {
 	}
 	jdkConfig := filepath.Join(cwd, ".java-version")
 	writeTestConfig(t, jdkConfig, "21")
-	legacy := config.LegacyGlobalPath(userDir)
-	writeTestConfig(t, legacy, "[jdks]\n'21'='/missing-jdk'")
+	userToolchain := config.UserPath(userDir, config.ToolchainFile)
+	writeTestConfig(t, userToolchain, "[jdks]\n'21'='/missing-jdk'")
 	mavenFile := config.ProjectPath(moduleDir)
 	writeTestConfig(t, mavenFile, "settings = './settings.xml'")
 	writeTestConfig(t, filepath.Join(cwd, ".mvn", "jvm.config"), "-Dpassword=hidden-value\n\n-Xmx1g\n")
@@ -75,7 +75,7 @@ func TestConfigMavenReportsSourcesWithoutLaunching(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		jdkConfig, legacy, "legacy fallback", "jdks.21", "M2_HOME",
+		jdkConfig, userToolchain, "jdks.21", "M2_HOME",
 		mavenFile, filepath.Join(moduleDir, "settings.xml"),
 		"TAVI_LOCAL_REPO", filepath.Join(cwd, "repo"), "JVM argument count  2",
 	} {
@@ -101,7 +101,7 @@ func TestConfigOverviewContinuesAfterMalformedConfig(t *testing.T) {
 	t.Setenv("TAVI_MCP_CONFIG", "")
 	t.Setenv("TAVI_LANG", "en")
 	writeTestConfig(t, config.ProjectPath(projectDir), "invalid = [")
-	writeTestConfig(t, config.Path(userDir, config.ToolchainFile), "")
+	writeTestConfig(t, config.UserPath(userDir, config.ToolchainFile), "")
 	var out, diag bytes.Buffer
 	err := Execute(context.Background(), []string{"config"}, nil, &out, &diag)
 	if err == nil || !strings.Contains(diag.String(), strconv.Quote(config.ProjectPath(projectDir))) {

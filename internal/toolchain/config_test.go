@@ -19,57 +19,18 @@ func writeConfig(t *testing.T, path, text string) {
 	}
 }
 
-func TestLoaderFallbackIsIndependentPerScope(t *testing.T) {
-	for _, scope := range []string{"legacy", "new global", "new project", "both"} {
-		t.Run(scope, func(t *testing.T) {
-			project, home := t.TempDir(), t.TempDir()
-			writeConfig(t, config.GlobalPath(home), "[defaults]\njdk='17'\nmaven_home='/legacy-maven'\n[jdks]\n'17'='/legacy-jdk'")
-			writeConfig(t, config.ProjectPath(project), "jdk='17'\nmaven='old'")
-			newGlobal := scope == "new global" || scope == "both"
-			newProject := scope == "new project" || scope == "both"
-			if newGlobal {
-				writeConfig(t, config.Path(home, config.ToolchainFile), "[defaults]\njdk='21'\nmaven='3.9'\n[jdks]\n'21'='/jdk21'\n[mavens]\n'3.9'='/maven39'")
-			}
-			if newProject {
-				writeConfig(t, config.Path(project, config.ToolchainFile), "")
-			}
-			got, err := (Loader{}).Load(project, home, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if newGlobal {
-				if got.Global.Defaults.MavenHome != "" || got.Global.JDKs["17"] != "" || got.Global.Defaults.Maven != "3.9" {
-					t.Fatal("legacy global fields revived", got)
-				}
-			} else if got.Global.Defaults.MavenHome != "/legacy-maven" {
-				t.Fatal(got)
-			}
-			if newProject {
-				if got.Project.JDK != "" || got.Project.Maven != "" {
-					t.Fatal("legacy project fields revived", got)
-				}
-			} else if got.Project.JDK != "17" || got.Project.Maven != "old" {
-				t.Fatal(got)
-			}
-		})
-	}
-}
-
-func TestLoaderInvalidNewFileNeverFallsBack(t *testing.T) {
+func TestLoaderRejectsInvalidFiles(t *testing.T) {
 	for _, name := range []string{"global syntax", "project syntax", "global unknown field", "project unknown field"} {
 		t.Run(name, func(t *testing.T) {
 			project, home := t.TempDir(), t.TempDir()
-			writeConfig(t, config.GlobalPath(home), "[defaults]\njdk='17'")
-			writeConfig(t, config.ProjectPath(project), "jdk='17'")
-			dir := project
+			path := config.Path(project, config.ToolchainFile)
 			if strings.HasPrefix(name, "global") {
-				dir = home
+				path = config.UserPath(home, config.ToolchainFile)
 			}
 			text := "jdk=["
 			if strings.Contains(name, "unknown") {
 				text = "settings='./settings.xml'"
 			}
-			path := config.Path(dir, config.ToolchainFile)
 			writeConfig(t, path, text)
 			if _, err := (Loader{}).Load(project, home, nil); err == nil || !strings.Contains(err.Error(), config.ToolchainFile) {
 				t.Fatal("bad shared file ignored", err)
@@ -105,7 +66,7 @@ func TestLoaderFindsNearestModuleAndStopsAtGitBoundary(t *testing.T) {
 
 func TestSharedJDKResolutionWithoutMaven(t *testing.T) {
 	project, home := t.TempDir(), t.TempDir()
-	writeConfig(t, config.Path(home, config.ToolchainFile), "[defaults]\njdk='17'\nmaven='missing'\n[jdks]\n'17'='/jdk17'\n'21'='/jdk21'")
+	writeConfig(t, config.UserPath(home, config.ToolchainFile), "[defaults]\njdk='17'\nmaven='missing'\n[jdks]\n'17'='/jdk17'\n'21'='/jdk21'")
 	writeConfig(t, config.Path(project, config.ToolchainFile), "jdk='17'")
 	got, err := (Loader{}).Load(project, home, map[string]string{"TAVI_JDK": "21"})
 	if err != nil {
@@ -140,7 +101,7 @@ func TestMavenSelectionPrecedenceAndExplicitErrors(t *testing.T) {
 	if _, err := ResolveMaven("missing", g, map[string]string{"MAVEN_HOME": "/fallback"}); err == nil {
 		t.Fatal("unknown version fell back to home")
 	}
-	if got, err := ResolveMaven("", Global{Defaults: Defaults{MavenHome: "/legacy"}}, map[string]string{"MAVEN_HOME": "/fallback"}); err != nil || got.Home != filepath.Clean("/legacy") {
+	if got, err := ResolveMaven("", Global{}, map[string]string{"MAVEN_HOME": "/fallback"}); err != nil || got.Home != filepath.Clean("/fallback") {
 		t.Fatal(got, err)
 	}
 }

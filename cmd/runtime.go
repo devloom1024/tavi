@@ -29,7 +29,7 @@ func resolveCommandConfig() (application.Context, maven.Config, error) {
 }
 
 func sharedLoader() toolchain.Loader {
-	return toolchain.Loader{LoadLegacyGlobal: deps.loadGlobal, LoadLegacyProject: deps.loadProject, DetectJDK: deps.detectJDKVersion, DetectJDKSource: toolchain.DetectJDK}
+	return toolchain.Loader{DetectJDK: deps.detectJDKVersion, DetectJDKSource: toolchain.DetectJDK}
 }
 
 func loadSharedConfig() (toolchain.Context, map[string]string, string, error) {

@@ -1,9 +1,9 @@
 package maven
 
 import (
-	"tavi/internal/config"
 	"path/filepath"
 	"runtime"
+	"tavi/internal/config"
 	"testing"
 )
 
@@ -11,7 +11,7 @@ func TestResolve_PrefersEnvThenProjectThenGlobal(t *testing.T) {
 	globalCfg := config.GlobalConfig{
 		Defaults: config.DefaultsConfig{
 			JDK:       "17",
-			MavenHome: `/global/maven-default`,
+			Maven:     "3.9",
 			Settings:  `~/global-settings.xml`,
 			LocalRepo: `~/global-repo`,
 		},

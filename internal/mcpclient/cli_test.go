@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"tavi/internal/config"
 	"time"
 )
 
@@ -155,7 +157,7 @@ func TestMCPIntegrationCLI(t *testing.T) {
 		t.Fatal(out, err, code, e)
 	}
 	// status/stop filter metadata without requiring configuration parsing.
-	configPath := filepath.Join(project, "mcp_servers.json")
+	configPath := config.Path(project, config.MCPFile)
 	configBytes, _ := os.ReadFile(configPath)
 	put(t, configPath, "broken")
 	out, err, code = run(project, "", "mcp", "--config", configPath, "--json", "status")
@@ -184,7 +186,7 @@ func TestMCPIntegrationCLI(t *testing.T) {
 	}
 
 	// Per-server configuration errors do not hide successful discovery results.
-	configFile := filepath.Join(project, "mcp_servers.json")
+	configFile := config.Path(project, config.MCPFile)
 	data, _ := os.ReadFile(configFile)
 	var config map[string]map[string]json.RawMessage
 	json.Unmarshal(data, &config)

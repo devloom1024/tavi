@@ -42,7 +42,10 @@ func resolveForOpen(ctx context.Context, name, override string, diagnostics io.W
 	if override != "" {
 		return resolve(name, override)
 	}
-	path := userSettingsPath()
+	path, err := userSettingsPath()
+	if err != nil {
+		return "", err
+	}
 	if path == "" {
 		return resolve(name, "")
 	}
@@ -58,12 +61,9 @@ func resolveForOpen(ctx context.Context, name, override string, diagnostics io.W
 	return selection.path, err
 }
 
-func userSettingsPath() string {
-	home, err := os.UserHomeDir()
-	if err != nil || !filepath.IsAbs(home) {
-		return ""
-	}
-	return config.Path(home, config.OpenFile)
+func userSettingsPath() (string, error) {
+	home, _ := os.UserHomeDir()
+	return config.UserConfig(home, config.OpenFile)
 }
 
 type launcherSelection struct {
@@ -94,25 +94,22 @@ func Save(name, override string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	if !filepath.IsAbs(home) {
-		return "", i18n.Errorf("用户目录需要是绝对路径: %q", home)
+	home, _ := os.UserHomeDir()
+	path := config.UserPath(home, config.OpenFile)
+	if path == "" {
+		return "", i18n.Errorf("configuration directory is unavailable")
 	}
 	executable, err := resolve(name, override)
 	if err != nil {
 		return "", err
 	}
-	path := config.Path(home, config.OpenFile)
-	if err := updateSettings(path, name, executable); err != nil {
+	if err := updateSettings(home, path, name, executable); err != nil {
 		return "", i18n.Errorf("保存编辑器配置 %q: %w", path, err)
 	}
 	return executable, nil
 }
 
-func updateSettings(path, name, executable string) error {
+func updateSettings(home, path, name, executable string) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -125,7 +122,11 @@ func updateSettings(path, name, executable string) error {
 	if err := lockSettings(lock); err != nil {
 		return i18n.Errorf("无法锁定编辑器配置: %w", err)
 	}
-	cfg, err := readSettings(path)
+	source, err := config.UserConfig(home, config.OpenFile)
+	if err != nil {
+		return err
+	}
+	cfg, err := readSettings(source)
 	if err != nil {
 		return err
 	}

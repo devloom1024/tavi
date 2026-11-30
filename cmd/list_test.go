@@ -9,21 +9,8 @@ import (
 )
 
 func TestListCommand_PrintsRegisteredToolchains(t *testing.T) {
-	original := deps
-	defer func() { deps = original }()
-
-	deps = baseTestDeps()
-	deps.userHomeDir = func() string { return `D:/home` }
-	deps.loadGlobal = func(string) (config.GlobalConfig, error) {
-		return config.GlobalConfig{
-			JDKs: map[string]string{
-				"17": `D:/jdks/jdk-17`,
-			},
-			Mavens: map[string]string{
-				"3.9": `D:/mavens/apache-maven-3.9.6`,
-			},
-		}, nil
-	}
+	_, home := toolchainTestDeps(t)
+	writeTestConfig(t, config.UserPath(home, config.ToolchainFile), "[jdks]\n'17'='D:/jdks/jdk-17'\n[mavens]\n'3.9'='D:/mavens/apache-maven-3.9.6'")
 
 	cmd := NewRootCmd()
 	var stdout bytes.Buffer

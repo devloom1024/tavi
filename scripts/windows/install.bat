@@ -11,11 +11,11 @@ if exist .env (
 )
 
 if not defined INSTALL_DIR (
-    if not defined LOCALAPPDATA (
-        echo LOCALAPPDATA is unavailable. Set INSTALL_DIR to select an installation directory.
+    if not defined USERPROFILE (
+        echo USERPROFILE is unavailable. Set INSTALL_DIR to select an installation directory.
         exit /b 1
     )
-    set "INSTALL_DIR=%LOCALAPPDATA%\Tavi\bin"
+    set "INSTALL_DIR=%USERPROFILE%\.local\bin"
 )
 for %%i in ("%INSTALL_DIR%") do set "INSTALL_DIR=%%~fi"
 
