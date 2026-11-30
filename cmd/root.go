@@ -51,6 +51,7 @@ func NewRootCmd() *cobra.Command {
 		commandModule{command: mcp, config: &configQuery{command: mcpcli.NewConfigCommand(), summary: mcpcli.ConfigSummary}},
 		newOpenModule(),
 		newToolchainModule(),
+		commandModule{command: newSSHCommand()},
 		commandModule{command: &cobra.Command{
 			Use: "version", Short: "Print tavi version", Args: cobra.NoArgs,
 			RunE: func(c *cobra.Command, _ []string) error { return handleVersion(c) },
