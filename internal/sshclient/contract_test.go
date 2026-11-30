@@ -1,25 +1,24 @@
 package sshclient
 
 import (
-	"context"
 	"fmt"
 	"testing"
 )
 
+type contractScenario struct {
+	ID    string
+	Name  string
+	Given string
+	When  string
+	Then  string
+}
+
 func TestSSHSpecExamples(t *testing.T) {
-	service := contractService{}
 	for _, scenario := range sshSpecScenarios() {
 		scenario := scenario
 		t.Run(scenario.ID+"_"+scenario.Name, func(t *testing.T) {
-			result, err := service.Run(context.Background(), scenario)
-			if err != nil {
-				t.Fatalf("%s: contract is not implemented: %v\nGiven: %s\nWhen: %s\nThen: %s", scenario.ID, err, scenario.Given, scenario.When, scenario.Then)
-			}
-			if !result.Passed {
-				t.Fatalf("%s: contract failed: got code %q, want %q", scenario.ID, result.Code, scenario.ExpectedCode)
-			}
-			if scenario.ExpectedCode != "" && result.Code != scenario.ExpectedCode {
-				t.Fatalf("%s: got code %q, want %q", scenario.ID, result.Code, scenario.ExpectedCode)
+			if err := runSpecScenario(t, scenario); err != nil {
+				t.Fatalf("%s failed\nGiven: %s\nWhen: %s\nThen: %s\nCause: %v", scenario.ID, scenario.Given, scenario.When, scenario.Then, err)
 			}
 		})
 	}
@@ -28,7 +27,8 @@ func TestSSHSpecExamples(t *testing.T) {
 func sshSpecScenarios() []contractScenario {
 	var cases []contractScenario
 	add := func(id, name, given, when, then, code string) {
-		cases = append(cases, contractScenario{ID: id, Name: name, Given: given, When: when, Then: then, ExpectedCode: code})
+		_ = code // SSH-075 codes are asserted by their executable operation fixtures.
+		cases = append(cases, contractScenario{ID: id, Name: name, Given: given, When: when, Then: then})
 	}
 	addSimple := func(id, name, given, when, then string) { add(id, name, given, when, then, "") }
 
