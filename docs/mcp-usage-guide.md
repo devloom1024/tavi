@@ -1,0 +1,215 @@
+# MCP Client 使用说明
+
+## 1. 用途和前提
+
+`tavi mcp` 是 MCP 客户端。agent 或用户可以通过命令行发现工具、查看参数 Schema，再调用本地或远程 MCP Server。tavi 本身不对外提供 MCP Server，也不内置模型。
+
+构建需要 Go 1.25 或更高版本。运行编译好的 tavi 不需要安装 Go；本地 Server 所需的 Node、Python、Java 或其他运行环境应已安装，tavi 不会下载 Server 或运行环境。远程 HTTP Server 不要求 JDK/Maven。
+
+## 2. 最短使用路径
+
+在项目目录创建 `.tavi/configs/config.mcp.json`，填入已有的 Server。
+
+```json
+{
+  "mcpServers": {
+    "local": {
+      "command": "node",
+      "args": ["./server.js"],
+      "cwd": "."
+    },
+    "remote": {
+      "url": "https://example.com/mcp",
+      "headers": {"Authorization": "Bearer ${MCP_TOKEN}"}
+    }
+  }
+}
+```
+
+示例程序、地址和凭据是占位内容，需要替换成实际 Server。可只保留其中一个 Server。
+
+```bash
+tavi mcp info local
+tavi mcp info local <tool>
+tavi mcp call local <tool> '{"key":"value"}'
+```
+
+第一次调用自动创建后台 worker 并连接 Server，后续调用复用。没有在途请求且空闲 60 秒后自动关闭。无需先执行 `start`；也可用 `tavi mcp start local` 提前建立连接。
+
+## 3. 配置查找
+
+按顺序选择一份 JSON 文件：
+
+1. `tavi mcp --config <path> ...`（简写 `-c`）
+2. `TAVI_MCP_CONFIG` 环境变量
+3. 最近的项目或模块配置 `.tavi/configs/config.mcp.json`
+4. 用户配置 `~/.tavi/configs/config.mcp.json`
+
+项目配置从当前目录向上查找，在最近的 Git 根目录停止并包含根目录本身。没有 Git 时，到最近的 `.tavi/configs/` 所在目录为止。缺少新项目文件时，按旧规则查找 `mcp_servers.json`，范围是当前目录到 Git 根目录，非 Git 目录只检查当前目录。用户级新文件缺失时读取 `~/.tavi/mcp_servers.json`。每次调用只使用选中的一份配置。显式路径不存在或选中的配置无法读取或解析时会报告文件路径。
+
+每个 Server 必须且只能指定 `command` 或 `url`。只在访问某 Server 时展开和验证它的环境变量引用，另一个 Server 缺少变量不会阻止指定调用；全量发现则逐个记录失败。
+
+`tavi config mcp` 显示选中的配置文件和各 Server 声明的传输方式。`tavi config mcp <server> --config <path>` 可指定配置文件并验证一个 Server；省略 `--config` 时沿用上面的自动查找顺序。查询在本地完成，显示空闲超时及可展示的工作目录。环境变量值、HTTP 请求头、URL 和启动参数省略。
+
+### 本地 stdio Server
+
+支持 `command`、`args`、`env`、`cwd`。command 和 args 分开配置，不把完整 shell 命令放入 command。env 覆盖继承的环境；`${NAME}` 在读取选中 Server 时展开，未设置的变量报错。
+
+新项目配置中的相对 `cwd` 以配置所属的项目或模块目录为基准。旧文件、用户文件和其他显式文件中的相对 `cwd` 仍以文件所在目录为基准。省略 `cwd` 时使用调用目录。Server 按有效工作目录解释参数中的相对路径。裸 `command` 按 Server 的 `PATH` 查找。
+
+迁移时将 `mcp_servers.json` 复制到同一作用域的新路径并保留原件。用户级文件如有相对 `cwd`，需按新文件所在的 `configs/` 目录调整。
+
+Windows 支持常见 `.cmd` / `.bat` 启动器，但参数或脚本路径包含双引号、百分号或换行时会拒绝启动，因为 cmd 无法透明传递这些值。此时直接配置 `node.exe` / `python.exe` 和脚本参数。
+
+### 远程 Streamable HTTP Server
+
+支持 `url` 和 `headers`；不接受本地的 args/env/cwd。URL 仅接受 http/https，不接受 userinfo 或片段。不会自动跟随 HTTP 重定向。支持静态认证头和环境引用；不提供交互式 OAuth 登录。
+
+### 工具过滤
+
+```json
+{
+  "mcpServers": {
+    "readonly": {
+      "url": "https://example.com/mcp",
+      "allowedTools": ["read_*", "list_*"],
+      "disabledTools": ["read_secret"],
+      "idleTimeout": "60s"
+    }
+  }
+}
+```
+
+匹配区分大小写，仅支持 `*`、`?` 和普通字符。disabledTools 优先；规则同时用于列表、Schema 查询和真实调用。空的 allowedTools 表示未限制。
+
+## 4. 命令
+
+| 命令 | 行为 |
+| --- | --- |
+| `tavi mcp` / `tavi mcp info` | 并发发现已配置 Server 和工具 |
+| `tavi mcp info <server>` | 只访问指定 Server，列出可用工具 |
+| `tavi mcp info <server> <tool>` | 输出该工具完整定义与 inputSchema |
+| `tavi mcp grep "*search*"` | 按工具名或 server/tool 名称搜索 |
+| `tavi mcp call <server> <tool> [json]` | 调用工具，默认输出完整结果 JSON |
+| `tavi mcp status [server]` | 查看当前项目已存在的 worker，不启动 Server |
+| `tavi mcp stop [server]` | 停止当前项目 worker 并取消其在途请求 |
+| `tavi mcp start <server>` | 建立或复用当前配置与 cwd 对应的连接，不调用业务工具 |
+| `tavi mcp restart <server>` | 等待在途请求完成，关闭旧连接并按当前配置建立新连接 |
+
+全部 MCP 选项在 `tavi mcp` 命令组内使用，不影响 `tavi mvn` 参数透传。
+
+| 选项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--config`, `-c` | 自动查找 | JSON 配置文件 |
+| `--json` | 关闭 | 发现和管理命令输出 JSON |
+| `--no-daemon` | 关闭 | 本次使用新连接，结束后关闭 |
+| `--timeout` | `120s` | 工具/列表请求、stdin 读取或管理操作的总期限 |
+| `--connect-timeout` | `30s` | MCP 连接期限 |
+| `--start-timeout` | `45s` | worker 启动及锁等待期限；显式 start/restart 的锁等待和启动阶段分别计时 |
+| `--idle-timeout` | Server 配置或 `60s` | 覆盖 worker 空闲回收期限，`0` 禁用 |
+| `--concurrency` | `5` | 全量发现并发上限，范围 1–64 |
+| `call --args-file` | 未设置 | 从文件读取工具参数 |
+| `status/stop --id` | 未设置 | 精确选择一个 worker 实例 ID，与 Server 名互斥 |
+| `status/stop --all-projects` | 关闭 | 显式扩大到当前 runtime 目录内的所有项目 |
+| `restart --drain-timeout` | `30s` | 等待在途请求完成的最长时间，必须大于 0 |
+| `restart --cancel-active` | 关闭 | 取消在途请求后重建连接 |
+
+### 参数输入
+
+```powershell
+# PowerShell：复杂输入推荐文件或管道，避免外部命令参数转义
+Get-Content -Raw request.json | tavi mcp call local tool_name
+tavi mcp call local tool_name --args-file request.json
+```
+
+```bash
+tavi mcp call local tool_name '{"key":"value"}'
+cat request.json | tavi mcp call local tool_name
+```
+
+内联 JSON 和 --args-file 互斥；只在二者都未指定时读取 stdin。终端中无参数时使用空对象；空管道也视为空对象。参数必须是 JSON 对象，保留输入中的数字精度。配置、输入和单条 IPC 消息上限为 16 MiB（IPC 包含元数据开销）。
+
+### 输出和退出码
+
+call 的 stdout 是完整 MCP 结果，保留 content、structuredContent、isError 和非文本数据。info/grep 默认简洁文本，--json 返回稳定的分组结构。日志和诊断走 stderr，不能作为协议结果解析。
+
+面向人的 worker 状态和错误提示支持中英文，使用 `TAVI_LANG=zh-CN` 或 `TAVI_LANG=en` 切换；完整选择规则见 [显示语言](tavi-usage-guide.md#25-显示语言)。JSON 结果、JSON 诊断、错误码以及 Server 返回的内容与工具定义不翻译。`TAVI_LANG` 不自动继承到 stdio Server，也不影响 worker 身份；显式配置的 Server env/header 引用仍按配置生效。
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 成功 |
+| 1 | 内部异常 |
+| 2 | 命令、输入、配置或禁用工具错误 |
+| 3 | 连接/协议错误、结果未知或发现部分失败 |
+| 4 | 工具返回 isError，仍输出原始结果 |
+| 124 | 超时 |
+| 130 | 取消 |
+
+全量发现即使部分失败也保留成功结果；JSON 输出的 errors 列表记录每个失败 Server，退出码为 3。
+
+## 5. 连接生命周期
+
+### 查看和选择实例
+
+```bash
+tavi mcp status
+tavi mcp status --all-projects
+tavi mcp status --id <worker-id>
+tavi mcp --json status
+tavi mcp stop --id <worker-id>
+tavi mcp stop local
+```
+
+`status` 已提供运行列表，不另设 `list`。`status` 和 `stop` 默认只选择当前项目；即使使用 ID，跨项目操作仍须显式传 `--all-projects`。同一个 Server 名可对应多个配置文件或 cwd，按名称停止会影响当前范围内全部同名实例；用 `--id` 可精确选择一次 worker 生命周期，重启后 ID 改变。PID 仅供诊断，不接受裸 PID 作为操作目标。
+
+状态包含 ID、项目、配置路径、有效 cwd、传输方式、PID、运行秒数、在途请求数、最后活动时间、空闲期限及预计回收时间。`health` 的 `responsive`、`draining`、`retiring`、`unavailable` 表示本地 worker 的响应或生命周期状态，不代表业务工具健康。最后活动时间在连接就绪及请求结束时更新，`status` 不续期；有在途请求、正在关闭或禁用空闲回收时，`expiresAt` 为 null。JSON 中 `idleTimeout` 的单位为纳秒，`uptimeSeconds` 为秒。
+
+`status/stop` 不加载配置内容，也不使用自动配置查找或 `TAVI_MCP_CONFIG` 过滤实例。显式 `--config` 作为配置文件路径过滤器，仍受项目范围约束；配置损坏或删除后也可以查看、停止实例。没有匹配实例时返回空列表并成功退出。损坏的运行元数据会报告错误，其他有效实例仍继续处理；响应失败且 PID 仍存活的实例显示 `unavailable`，不会强制按 PID 杀进程。
+
+### 启动、停止与重启
+
+```bash
+tavi mcp start local
+tavi mcp restart local
+tavi mcp restart local --drain-timeout 2m --timeout 3m
+tavi mcp restart local --cancel-active
+```
+
+`start` 幂等：相同连接已运行时返回 `already_running`，否则返回 `started`。它完成 MCP 协议连接，不执行工具，也不将连接永久保活，仍遵循 `idleTimeout`。`start/restart` 必须指定一个 Server，按普通配置优先级选择文件和当前有效 cwd，不支持跨项目或 ID 选择，不接受 `--no-daemon`。
+
+`stop` 取消目标实例的在途请求，等待自有连接和本地 Server 清理完成后才返回 `stopped`；发现实例已经退出时返回 `already_stopped`；关闭失败或未能确认清理完成时返回 `failed`。JSON 输出为逐实例的 `{state, result, error?}` 数组，部分失败仍保留其他结果，并以非零状态退出。
+
+`restart` 只重建当前项目、配置文件、Server 和有效 cwd 对应的连接槽位。默认先暂停接收新请求，等待已有请求结束，再清理并建立新连接，成功返回 `restarted`；实例尚未运行时直接建立连接。等待超过 `--drain-timeout` 返回 `WORKER_BUSY`（退出码 3），恢复接收请求并保留原连接。等待过程中取消命令也会恢复原连接；若已开始关闭，取消不能撤回已经发生的关闭。操作总时间仍受 `--timeout` 限制。
+
+只有 `--cancel-active` 主动取消请求。旧实例关闭无法确认时不启动替代实例；旧实例已关闭但新连接启动失败时返回失败，不自动回滚或重放工具调用。`start/restart --json` 输出单个 `{state, result, error?}` 对象。旧版本 worker 的新增状态字段可能为空；它不支持等待式重启时会报错，可先显式停止再启动。
+
+### 连接复用与回收
+
+默认复用 worker。连接身份包含项目、配置路径、Server key、有效 cwd、连接参数、有效环境/认证指纹、客户端与二进制版本信息。不同项目的同名 Server 不共享 worker；同一项目在不同 cwd 下也可能产生不同连接。项目配置中设置 cwd 为 `.` 可统一工作目录。
+
+配置或认证变化后创建新连接，旧连接完成在途请求后回收。正常空闲计时从最后一个请求结束时开始；正在运行的长请求不会被空闲回收打断。
+
+```bash
+# 需要较长的工具请求
+tavi mcp --timeout 10m call local slow_tool --args-file request.json
+
+# 保留进程内状态，直到显式停止
+tavi mcp --idle-timeout 0 info local
+tavi mcp stop local
+```
+
+若需要跨调用保留状态，应在后续命令中保持相同的连接配置，包括 idle-timeout。也可以把 idleTimeout 写入 Server 配置，避免每次传递覆盖选项。服务自身的 handle/token 仍有自己的生命周期，客户端不承诺永久保存业务状态。
+
+stdio 回收关闭输入流、等待退出，必要时清理自有进程树；HTTP 只关闭客户端连接，不停止远程服务。Windows 使用命名管道和 Job Object，macOS/Linux 使用 Unix socket 和进程组。状态文件存放在私有临时目录；可用 `TAVI_MCP_RUNTIME_DIR` 指定短的本地目录。Unix socket 路径受系统长度限制。
+
+工具调用发出后不会自动重放。遇到响应丢失返回 CALL_OUTCOME_UNKNOWN；超时和取消也可能已在远端产生效果，不能据此认定工具没有执行。Server 退出时 worker 回收，之后的新请求可建立新连接。
+
+## 6. 当前边界与排查
+
+- 支持 stdio 和 Streamable HTTP，以及 SDK 支持的对应新旧协议版本；不提供已弃用的独立 HTTP+SSE 传输。
+- 不内置交互式 OAuth、模型 sampling、resources/prompts 命令。需要额外交互的工具返回 INPUT_REQUIRED。
+- Server 的 stdout 必须仅包含 MCP 协议。为防止 Server 输出污染结果或泄露配置，本版不转发其 stderr；连接失败时可用 --no-daemon 缩小问题范围，并独立检查 Server。
+- WORKER_UNAVAILABLE 表示已有进程无法确认健康；不会按一个陈旧 PID 盲目终止进程或自动重放调用。
+- 管理范围限于本机当前 runtime 目录内由 tavi 建立的 worker；跨项目须显式选择。停止 HTTP 连接不停止远程 Server，也不停止此前通过 IDE 工具启动的业务应用。
+
+自动化验证和实现边界见 [MCP Client 技术设计](designs/mcp-client-design.md)。

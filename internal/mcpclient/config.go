@@ -1,0 +1,340 @@
+package mcpclient
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"tavi/internal/config"
+)
+
+const MaxMessage = 16 * 1024 * 1024
+const ClientVersion = "mcp-client-2"
+
+type ServerConfig struct {
+	Command       string            `json:"command,omitempty"`
+	Args          []string          `json:"args,omitempty"`
+	Cwd           string            `json:"cwd,omitempty"`
+	Env           map[string]string `json:"env,omitempty"`
+	URL           string            `json:"url,omitempty"`
+	Headers       map[string]string `json:"headers,omitempty"`
+	AllowedTools  []string          `json:"allowedTools,omitempty"`
+	DisabledTools []string          `json:"disabledTools,omitempty"`
+	IdleTimeout   string            `json:"idleTimeout,omitempty"`
+}
+type Config struct {
+	Servers map[string]json.RawMessage `json:"mcpServers"`
+	Path    string                     `json:"-"`
+	Project string                     `json:"-"`
+	Dir     string                     `json:"-"`
+
+	projectConfigDir string
+}
+type Resolved struct {
+	Name        string        `json:"name"`
+	ConfigPath  string        `json:"configPath"`
+	Project     string        `json:"project"`
+	Server      ServerConfig  `json:"server"`
+	Environment []string      `json:"environment,omitempty"`
+	Idle        time.Duration `json:"idle"`
+}
+
+var variable = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+func ProjectRoot(dir string) string {
+	if root := config.GitRoot(dir); root != "" {
+		return root
+	}
+	return dir
+}
+func LoadConfig(explicit, dir, home string) (*Config, error) {
+	cfg, _, err := loadConfig(explicit, dir, home)
+	return cfg, err
+}
+
+type configFile struct {
+	path, source    string
+	legacy, missing bool
+}
+
+func loadConfig(explicit, dir, home string) (*Config, configFile, error) {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, configFile{}, err
+	}
+	dir, _ = filepath.EvalSymlinks(dir)
+	if dir == "" {
+		return nil, configFile{}, failure("CONFIG_PATH", "working directory does not exist", 2)
+	}
+	project := ProjectRoot(dir)
+	file := configFile{path: explicit, source: "--config"}
+	if file.path == "" {
+		file = configFile{path: os.Getenv("TAVI_MCP_CONFIG"), source: "TAVI_MCP_CONFIG"}
+	}
+	automatic := file.path == ""
+	if automatic {
+		file, err = defaultConfigPath(dir, project, home)
+		if err != nil {
+			return nil, file, failure("CONFIG_PATH", err.Error(), 2)
+		}
+	}
+	selected := file.path
+	if !filepath.IsAbs(selected) {
+		selected = filepath.Join(dir, selected)
+	}
+	selected = filepath.Clean(selected)
+	file.path = selected
+	data, err := os.ReadFile(selected)
+	if err != nil {
+		if automatic && os.IsNotExist(err) {
+			exists, statErr := config.Exists(selected)
+			file.missing = !exists && statErr == nil
+		}
+		return nil, file, failure("CONFIG_NOT_FOUND", fmt.Sprintf("cannot read configuration: %s", selected), 2)
+	}
+	if len(data) > MaxMessage {
+		return nil, file, failure("CONFIG_TOO_LARGE", fmt.Sprintf("configuration %q exceeds 16 MiB", selected), 2)
+	}
+	var cfg Config
+	if err = json.Unmarshal(bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf}), &cfg); err != nil || cfg.Servers == nil {
+		return nil, file, failure("CONFIG_INVALID", fmt.Sprintf("configuration %q: expected JSON object with mcpServers object", selected), 2)
+	}
+	cfg.Path, err = filepath.EvalSymlinks(selected)
+	if err != nil {
+		return nil, file, err
+	}
+	cfg.Project = project
+	cfg.Dir = dir
+	configDir := filepath.Dir(selected)
+	if filepath.Base(selected) == config.MCPFile && filepath.Base(configDir) == "configs" {
+		base := filepath.Dir(filepath.Dir(configDir))
+		if config.Path(base, config.MCPFile) == selected && !config.IsHome(base, home) {
+			cfg.projectConfigDir = base
+		}
+	}
+	return &cfg, file, nil
+}
+
+func defaultConfigPath(dir, project, home string) (configFile, error) {
+	if path, _, err := config.FindProject(dir, home, config.MCPFile); path != "" || err != nil {
+		return configFile{path: path, source: "project"}, err
+	}
+	for p := dir; ; p = filepath.Dir(p) {
+		path := filepath.Join(p, "mcp_servers.json")
+		if exists, err := config.Exists(path); exists || err != nil {
+			return configFile{path: path, source: "project", legacy: true}, err
+		}
+		if p == project {
+			break
+		}
+	}
+	primary := config.Path(home, config.MCPFile)
+	path, err := config.FirstExisting(primary, filepath.Join(home, ".tavi", "mcp_servers.json"))
+	return configFile{path: path, source: "user", legacy: path != primary}, err
+}
+func (c *Config) Names() []string {
+	names := make([]string, 0, len(c.Servers))
+	for n := range c.Servers {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+func (c *Config) readServer(name string) (ServerConfig, error) {
+	raw, ok := c.Servers[name]
+	if !ok {
+		return ServerConfig{}, failure("SERVER_NOT_FOUND", fmt.Sprintf("unknown server %q; available: %s", name, strings.Join(c.Names(), ", ")), 2)
+	}
+	var server ServerConfig
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' || json.Unmarshal(raw, &server) != nil {
+		return ServerConfig{}, failure("CONFIG_INVALID", "invalid server configuration: "+name, 2)
+	}
+	return server, nil
+}
+
+func (c *Config) Resolve(name string) (Resolved, error) {
+	server, err := c.readServer(name)
+	if err != nil {
+		return Resolved{}, err
+	}
+	expand := func(s string) (string, error) {
+		var missing string
+		v := variable.ReplaceAllStringFunc(s, func(match string) string {
+			key := variable.FindStringSubmatch(match)[1]
+			value, ok := os.LookupEnv(key)
+			if !ok {
+				missing = key
+			}
+			return value
+		})
+		if missing != "" {
+			return "", failure("MISSING_ENV_VAR", "missing environment variable "+missing+" for "+name, 2)
+		}
+		return v, nil
+	}
+	for key := range server.Env {
+		if key == "" || strings.ContainsAny(key, "=\x00") {
+			return Resolved{}, failure("CONFIG_INVALID", "invalid server environment variable name", 2)
+		}
+	}
+	for _, v := range []*string{&server.Command, &server.Cwd, &server.URL} {
+		*v, err = expand(*v)
+		if err != nil {
+			return Resolved{}, err
+		}
+	}
+	for i := range server.Args {
+		server.Args[i], err = expand(server.Args[i])
+		if err != nil {
+			return Resolved{}, err
+		}
+	}
+	for _, values := range []map[string]string{server.Env, server.Headers} {
+		for k, v := range values {
+			values[k], err = expand(v)
+			if err != nil {
+				return Resolved{}, err
+			}
+		}
+	}
+	if (server.Command == "") == (server.URL == "") {
+		return Resolved{}, failure("CONFIG_INVALID", "server must specify exactly one of command or url: "+name, 2)
+	}
+	if server.URL != "" {
+		u, e := url.Parse(server.URL)
+		if e != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" {
+			return Resolved{}, failure("CONFIG_INVALID", "expected HTTP(S) MCP endpoint without userinfo or fragment", 2)
+		}
+		if len(server.Args) > 0 || len(server.Env) > 0 || server.Cwd != "" {
+			return Resolved{}, failure("CONFIG_INVALID", "HTTP server cannot specify args/env/cwd", 2)
+		}
+	} else if len(server.Headers) > 0 {
+		return Resolved{}, failure("CONFIG_INVALID", "stdio server cannot specify headers", 2)
+	}
+	if server.Cwd == "" {
+		server.Cwd = c.Dir
+	} else if !filepath.IsAbs(server.Cwd) {
+		base := c.projectConfigDir
+		if base == "" {
+			base = filepath.Dir(c.Path)
+		}
+		server.Cwd = filepath.Join(base, server.Cwd)
+	}
+	server.Cwd = filepath.Clean(server.Cwd)
+	if server.Command != "" && (strings.ContainsAny(server.Command, "/\\") && !filepath.IsAbs(server.Command)) {
+		server.Command = filepath.Join(server.Cwd, server.Command)
+	}
+	if err = validatePatterns(server.AllowedTools, server.DisabledTools); err != nil {
+		return Resolved{}, err
+	}
+	idle := 60 * time.Second
+	if server.IdleTimeout != "" {
+		idle, err = time.ParseDuration(server.IdleTimeout)
+		if err != nil || idle < 0 {
+			return Resolved{}, failure("CONFIG_INVALID", "idleTimeout must be a nonnegative duration (0 disables expiry)", 2)
+		}
+	}
+	env := map[string]string{}
+	// HTTP proxy and certificate settings also affect a remote connection.
+	// Fingerprint the complete inherited snapshot for both transports.
+	for _, entry := range os.Environ() {
+		key, value, ok := strings.Cut(entry, "=")
+		if ok && envKey(key) != envKey("TAVI_LANG") {
+			env[envKey(key)] = value
+		}
+	}
+	for k, v := range server.Env {
+		env[envKey(k)] = v
+	}
+	environment := make([]string, 0, len(env))
+	for k, v := range env {
+		environment = append(environment, k+"="+v)
+	}
+	sort.Strings(environment)
+	return Resolved{Name: name, ConfigPath: c.Path, Project: c.Project, Server: server, Environment: environment, Idle: idle}, nil
+}
+func validatePatterns(lists ...[]string) error {
+	for _, list := range lists {
+		for _, pattern := range list {
+			if strings.ContainsAny(pattern, "[]\\") {
+				return failure("CONFIG_INVALID", "tool patterns support only literals, * and ?", 2)
+			}
+		}
+	}
+	return nil
+}
+func Match(pattern, name string) bool {
+	var b strings.Builder
+	b.WriteString("^")
+	for _, r := range pattern {
+		switch r {
+		case '*':
+			b.WriteString(".*")
+		case '?':
+			b.WriteByte('.')
+		default:
+			b.WriteString(regexp.QuoteMeta(string(r)))
+		}
+	}
+	b.WriteString("$")
+	return regexp.MustCompile(b.String()).MatchString(name)
+}
+func (r Resolved) Allows(name string) bool {
+	for _, p := range r.Server.DisabledTools {
+		if Match(p, name) {
+			return false
+		}
+	}
+	if len(r.Server.AllowedTools) == 0 {
+		return true
+	}
+	for _, p := range r.Server.AllowedTools {
+		if Match(p, name) {
+			return true
+		}
+	}
+	return false
+}
+func digest(v any) string {
+	b, _ := json.Marshal(v)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+func (r Resolved) Slot() string {
+	return digest([]string{r.Project, r.ConfigPath, r.Name, r.Server.Cwd})
+}
+func (r Resolved) Key(binary string) string {
+	stamp := ""
+	if s, e := os.Stat(binary); e == nil {
+		stamp = fmt.Sprintf("%d/%d", s.Size(), s.ModTime().UnixNano())
+	}
+	return digest([]any{ClientVersion, binary, stamp, r})
+}
+func ParseArguments(reader io.Reader) (json.RawMessage, error) {
+	data, err := io.ReadAll(io.LimitReader(reader, MaxMessage+1))
+	if err != nil {
+		return nil, failure("INVALID_INPUT", "cannot read JSON arguments", 2)
+	}
+	data = bytes.TrimSpace(bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf}))
+	if len(data) == 0 {
+		return json.RawMessage("{}"), nil
+	}
+	if len(data) > MaxMessage {
+		return nil, failure("INPUT_TOO_LARGE", "arguments exceed 16 MiB", 2)
+	}
+	if data[0] != '{' || !json.Valid(data) {
+		return nil, failure("INVALID_JSON_ARGUMENTS", "tool arguments must be a JSON object", 2)
+	}
+	return json.RawMessage(data), nil
+}

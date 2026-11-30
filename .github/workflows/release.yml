@@ -1,0 +1,93 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version tag (e.g. v0.2.0)"
+        required: true
+        type: string
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        run: go test ./...
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build
+        env:
+          VERSION: ${{ github.event.inputs.version || github.ref_name }}
+          LDFLAGS: -s -w -X main.version=${{ github.event.inputs.version || github.ref_name }}
+        run: |
+          mkdir -p bin
+
+          GOOS=linux   GOARCH=amd64 go build -ldflags "${LDFLAGS}" -o bin/tavi-linux-amd64   .
+          GOOS=linux   GOARCH=arm64 go build -ldflags "${LDFLAGS}" -o bin/tavi-linux-arm64   .
+          GOOS=darwin  GOARCH=amd64 go build -ldflags "${LDFLAGS}" -o bin/tavi-darwin-amd64  .
+          GOOS=darwin  GOARCH=arm64 go build -ldflags "${LDFLAGS}" -o bin/tavi-darwin-arm64  .
+          GOOS=windows GOARCH=amd64 go build -ldflags "${LDFLAGS}" -o bin/tavi-windows-amd64.exe .
+          GOOS=windows GOARCH=arm64 go build -ldflags "${LDFLAGS}" -o bin/tavi-windows-arm64.exe .
+
+      - name: Generate checksums
+        working-directory: bin
+        run: sha256sum * > checksums.txt
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tavi-binaries
+          path: bin/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: tavi-binaries
+          path: bin
+
+      - name: Upload Release Assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${{ github.event.inputs.version || github.ref_name }}"
+          gh release upload "$VERSION" bin/* --clobber

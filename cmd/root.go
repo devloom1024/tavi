@@ -1,0 +1,127 @@
+package cmd
+
+import (
+	"context"
+	"io"
+
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
+
+	mcpcli "tavi/cmd/mcp"
+	"tavi/internal/application"
+	"tavi/internal/i18n"
+)
+
+func NewRootCmd() *cobra.Command {
+	var dryRun bool
+	root := &cobra.Command{
+		Use:          "tavi",
+		Short:        "Command-line tools for agents",
+		Long:         "tavi is a command-line toolkit for agents. It calls MCP tools, runs Maven with a selected Java toolchain, and opens directories in editors.",
+		Example:      "  tavi mvn clean test\n  tavi --dry-run mvn clean test\n  tavi config mvn\n  tavi mcp info\n  tavi open idea .\n  tavi toolchain info",
+		SilenceUsage: true, SilenceErrors: true, TraverseChildren: true,
+		Args: cobra.NoArgs,
+		RunE: func(c *cobra.Command, _ []string) error { return c.Help() },
+	}
+	root.CompletionOptions.DisableDefaultCmd = true
+	mvn := newMavenCommand(&dryRun)
+	root.Flags().BoolVar(&dryRun, "dry-run", false, "Preview Maven execution; use before mvn")
+	checkRootFlags := func(c *cobra.Command, _ []string) error {
+		for parent := c.Parent(); parent != nil; parent = parent.Parent() {
+			if help, _ := parent.Flags().GetBool("help"); help {
+				return pflag.ErrHelp
+			}
+		}
+		if root.Flags().Changed("dry-run") && c != mvn {
+			return i18n.Errorf("--dry-run 仅用于 tavi --dry-run mvn <Maven 参数...>")
+		}
+		return nil
+	}
+	root.PersistentPreRunE = checkRootFlags
+	mcp := mcpcli.NewCommand()
+	validateMCP := mcp.PersistentPreRunE
+	mcp.PersistentPreRunE = func(c *cobra.Command, args []string) error {
+		if err := checkRootFlags(c, args); err != nil {
+			return err
+		}
+		return validateMCP(c, args)
+	}
+	registerModules(root,
+		commandModule{command: mvn, config: newMavenConfigQuery()},
+		commandModule{command: mcp, config: &configQuery{command: mcpcli.NewConfigCommand(), summary: mcpcli.ConfigSummary}},
+		newOpenModule(),
+		newToolchainModule(),
+		commandModule{command: &cobra.Command{
+			Use: "version", Short: "Print tavi version", Args: cobra.NoArgs,
+			RunE: func(c *cobra.Command, _ []string) error { return handleVersion(c) },
+		}},
+	)
+	for _, group := range root.Commands() {
+		if group.HasSubCommands() {
+			addGroupHelp(group)
+		}
+	}
+	addGroupHelp(root)
+	initializeHelpFlags(root)
+	t := i18n.Detect()
+	applyLocalization(root, t)
+	root.Long += "\n\n" + t.Text("Set TAVI_LANG=zh-CN or TAVI_LANG=en to override the display language.")
+	return root
+}
+
+func newMavenCommand(dryRun *bool) *cobra.Command {
+	return &cobra.Command{
+		Use:                "mvn [Maven arguments...]",
+		Short:              "Run Maven with the selected JDK and Maven installation",
+		Long:               "Run Maven with the shared toolchain and Maven execution settings.\nAll arguments after mvn are passed unchanged to Maven, including --help.\nUse tavi --dry-run mvn <arguments...> to preview execution.",
+		Example:            "  tavi mvn clean install\n  tavi mvn -pl module -am test\n  tavi --dry-run mvn clean test",
+		DisableFlagParsing: true,
+		RunE: func(c *cobra.Command, args []string) error {
+			return runTool(c, application.Request{Tool: "mvn", Args: append([]string(nil), args...), DryRun: *dryRun})
+		},
+	}
+}
+
+func initializeHelpFlags(command *cobra.Command) {
+	command.InitDefaultHelpFlag()
+	for _, child := range command.Commands() {
+		initializeHelpFlags(child)
+	}
+}
+
+func addGroupHelp(group *cobra.Command) {
+	help := &cobra.Command{Use: "help [command...]", Short: "Help about a command in this group",
+		RunE: func(_ *cobra.Command, args []string) error {
+			target, rest, err := group.Find(args)
+			if err != nil {
+				return err
+			}
+			if len(rest) > 0 {
+				return i18n.Errorf("unknown help topic %q for %s", rest, group.CommandPath())
+			}
+			target.InitDefaultHelpFlag()
+			return target.Help()
+		},
+	}
+	if group.Parent() == nil {
+		help.Short = "Help about any command"
+		group.SetHelpCommand(help)
+	} else {
+		group.AddCommand(help)
+	}
+}
+
+// Execute is the CLI boundary. Discovery is used only to retain MCP diagnostics
+// when parsing fails before a leaf command executes.
+func Execute(ctx context.Context, args []string, in io.Reader, out, diagnostics io.Writer) error {
+	root := NewRootCmd()
+	t := i18n.FromContext(root.Context())
+	root.SetContext(i18n.WithTranslator(ctx, t))
+	root.SetIn(in)
+	root.SetOut(out)
+	root.SetErr(diagnostics)
+	root.SetArgs(args)
+	selected, _, _ := root.Find(args)
+	_, err := root.ExecuteC()
+	return t.Error(mcpcli.FormatError(selected, err))
+}
