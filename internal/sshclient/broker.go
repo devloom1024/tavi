@@ -88,12 +88,25 @@ func (b *CredentialBroker) Put(profile, secret string) {
 	b.cache[profile] = Credential{Secret: secret, Reference: profile, ExpiresAt: b.now().Add(b.TTL)}
 }
 func (b *CredentialBroker) Use(profile string) (Credential, error) {
+	return b.use(profile, b.TTL)
+}
+
+// UseFor applies a profile's credential_ttl without changing the broker-wide
+// default used by other profiles.
+func (b *CredentialBroker) UseFor(profile string, ttl time.Duration) (Credential, error) {
+	if ttl <= 0 {
+		ttl = b.TTL
+	}
+	return b.use(profile, ttl)
+}
+
+func (b *CredentialBroker) use(profile string, ttl time.Duration) (Credential, error) {
 	c, err := b.Get(profile)
 	if err != nil {
 		return Credential{}, err
 	}
 	b.mu.Lock()
-	c.ExpiresAt = b.now().Add(b.TTL)
+	c.ExpiresAt = b.now().Add(ttl)
 	b.cache[profile] = c
 	b.mu.Unlock()
 	return c, nil

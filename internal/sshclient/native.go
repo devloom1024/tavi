@@ -3,6 +3,7 @@ package sshclient
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -229,30 +230,54 @@ func (s *nativeShell) Stderr() io.Reader { return s.stderr }
 type nativeForward struct {
 	listener net.Listener
 	done     chan struct{}
+	failed   chan struct{}
 }
 
 func (c *nativeConnection) StartForward(ctx context.Context, f Forwarding) (io.Closer, error) {
-	if f.Kind != "local" && f.Kind != "dynamic" {
-		return nil, sshError(CodeConnectFailed, "remote forwarding requires a configured remote listener", 3, nil)
+	if f.Kind != "local" && f.Kind != "remote" && f.Kind != "dynamic" {
+		return nil, sshError(CodeConfigInvalid, "unsupported forwarding kind", 2, nil)
 	}
-	listener, err := net.Listen("tcp", f.Listen)
+	var listener net.Listener
+	var err error
+	if f.Kind == "remote" {
+		listener, err = c.client.Listen("tcp", f.Listen)
+	} else {
+		listener, err = net.Listen("tcp", f.Listen)
+	}
 	if err != nil {
 		return nil, sshError(CodeConnectFailed, "cannot listen for SSH forwarding", 3, err)
 	}
-	forward := &nativeForward{listener: listener, done: make(chan struct{})}
+	forward := &nativeForward{listener: listener, done: make(chan struct{}), failed: make(chan struct{})}
 	go func() {
 		for {
 			client, err := listener.Accept()
 			if err != nil {
+				select {
+				case <-forward.done:
+				default:
+					close(forward.failed)
+				}
 				return
 			}
 			go func() {
 				defer client.Close()
-				remote, err := c.client.Dial("tcp", f.Target)
+				target := f.Target
+				if f.Kind == "dynamic" {
+					target, err = readSOCKS5Target(client)
+					if err != nil {
+						return
+					}
+				}
+				remote, err := c.client.Dial("tcp", target)
 				if err != nil {
 					return
 				}
 				defer remote.Close()
+				if f.Kind == "dynamic" {
+					if _, err = client.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+						return
+					}
+				}
 				go io.Copy(remote, client)
 				io.Copy(client, remote)
 			}()
@@ -267,6 +292,56 @@ func (c *nativeConnection) StartForward(ctx context.Context, f Forwarding) (io.C
 	}()
 	return forward, nil
 }
+
+func readSOCKS5Target(conn net.Conn) (string, error) {
+	var header [2]byte
+	if _, err := io.ReadFull(conn, header[:]); err != nil || header[0] != 5 {
+		return "", fmt.Errorf("invalid SOCKS5 greeting")
+	}
+	methods := make([]byte, int(header[1]))
+	if _, err := io.ReadFull(conn, methods); err != nil {
+		return "", err
+	}
+	if _, err := conn.Write([]byte{5, 0}); err != nil {
+		return "", err
+	}
+	var request [4]byte
+	if _, err := io.ReadFull(conn, request[:]); err != nil || request[0] != 5 || request[1] != 1 {
+		return "", fmt.Errorf("unsupported SOCKS5 request")
+	}
+	var host string
+	switch request[3] {
+	case 1:
+		var raw [4]byte
+		if _, err := io.ReadFull(conn, raw[:]); err != nil {
+			return "", err
+		}
+		host = net.IP(raw[:]).String()
+	case 3:
+		var length [1]byte
+		if _, err := io.ReadFull(conn, length[:]); err != nil {
+			return "", err
+		}
+		raw := make([]byte, int(length[0]))
+		if _, err := io.ReadFull(conn, raw); err != nil {
+			return "", err
+		}
+		host = string(raw)
+	case 4:
+		var raw [16]byte
+		if _, err := io.ReadFull(conn, raw[:]); err != nil {
+			return "", err
+		}
+		host = net.IP(raw[:]).String()
+	default:
+		return "", fmt.Errorf("unsupported SOCKS5 address")
+	}
+	var port [2]byte
+	if _, err := io.ReadFull(conn, port[:]); err != nil {
+		return "", err
+	}
+	return net.JoinHostPort(host, fmt.Sprint(binary.BigEndian.Uint16(port[:]))), nil
+}
 func (f *nativeForward) Close() error {
 	select {
 	case <-f.done:
@@ -275,3 +350,5 @@ func (f *nativeForward) Close() error {
 	}
 	return f.listener.Close()
 }
+
+func (f *nativeForward) Done() <-chan struct{} { return f.failed }

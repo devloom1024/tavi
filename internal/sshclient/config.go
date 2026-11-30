@@ -93,6 +93,17 @@ func (p Profile) validate(name string) error {
 	if p.Auth != "" && p.Auth != "password" && p.Auth != "key" && p.Auth != "agent" {
 		return sshError(CodeConfigInvalid, "unsupported auth method", 2, nil)
 	}
+	for _, f := range p.Forwardings {
+		if f.Kind != "local" && f.Kind != "remote" && f.Kind != "dynamic" {
+			return sshError(CodeConfigInvalid, "unsupported forwarding kind", 2, nil)
+		}
+		if strings.TrimSpace(f.Listen) == "" {
+			return sshError(CodeConfigInvalid, "forwarding listen address is required", 2, nil)
+		}
+		if f.Kind != "dynamic" && strings.TrimSpace(f.Target) == "" {
+			return sshError(CodeConfigInvalid, "forwarding target is required", 2, nil)
+		}
+	}
 	return nil
 }
 func NormalizeName(name string) string {

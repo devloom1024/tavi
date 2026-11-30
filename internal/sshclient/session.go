@@ -133,7 +133,7 @@ func (m *Manager) Start(ctx context.Context, name string) (State, error) {
 				return State{}, s.errState()
 			}
 		} else {
-			credential, err = m.broker.Use(name)
+			credential, err = m.broker.UseFor(name, p.CredentialTTL)
 			if err != nil && p.Auth != "" {
 				m.fail(s, err)
 				return State{}, err

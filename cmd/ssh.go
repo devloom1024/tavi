@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 
 	"github.com/spf13/cobra"
 	"tavi/internal/sshclient"
@@ -14,6 +13,7 @@ import (
 func newSSHCommand() *cobra.Command {
 	var configPath string
 	var jsonMode bool
+	broker := sshclient.NewCredentialBroker(sshclient.SystemKeychain{}, 0)
 	root := &cobra.Command{Use: "ssh", Short: "Manage SSH connection sessions"}
 	root.PersistentFlags().StringVar(&configPath, "config", "", "SSH TOML configuration")
 	root.PersistentFlags().BoolVar(&jsonMode, "json", false, "Output structured JSON")
@@ -43,7 +43,7 @@ func newSSHCommand() *cobra.Command {
 		return &sshclient.Config{Path: path, Groups: map[string]sshclient.Group{}, Connections: map[string]sshclient.Profile{}}, nil
 	}
 	manager := func(cfg *sshclient.Config) *sshclient.RuntimeManager {
-		return sshclient.NewRuntimeManager(cfg, sshclient.NewCredentialBroker(sshclient.SystemKeychain{}, 0), os.Getenv("TAVI_SSH_RUNTIME_DIR"), "")
+		return sshclient.NewRuntimeManager(cfg, broker, os.Getenv("TAVI_SSH_RUNTIME_DIR"), "")
 	}
 	output := func(cmd *cobra.Command, value any) error {
 		if !jsonMode {
@@ -199,7 +199,7 @@ func newSSHCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		result, err := manager(cfg).Exec(cmd.Context(), args[0], strings.Join(args[1:], " "))
+		result, err := manager(cfg).ExecArgs(cmd.Context(), args[0], args[1:])
 		if err != nil {
 			return err
 		}
@@ -208,7 +208,6 @@ func newSSHCommand() *cobra.Command {
 	root.AddCommand(execCmd)
 
 	authCmd := &cobra.Command{Use: "auth"}
-	broker := sshclient.NewCredentialBroker(sshclient.SystemKeychain{}, 0)
 	authCmd.AddCommand(&cobra.Command{Use: "status", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		return output(cmd, map[string]any{"running": true, "credentials": broker.Status()})
 	}})

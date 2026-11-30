@@ -129,7 +129,7 @@ func (m *RuntimeManager) getCredential(ctx context.Context, name string, p Profi
 		}
 		return Credential{}, nil
 	}
-	c, err := m.Broker.Use(name)
+	c, err := m.Broker.UseFor(name, p.CredentialTTL)
 	if err != nil && p.Auth == "" {
 		var e *Error
 		if errors.As(err, &e) && e.Code == CodeCredentialRequired {
@@ -177,9 +177,17 @@ func (m *RuntimeManager) Start(ctx context.Context, name string) (State, error) 
 	if err = cmd.Start(); err != nil {
 		return State{}, sshError(CodeWorkerUnavailable, "cannot start SSH worker", 3, err)
 	}
+	// Always reap the child. Checking only the PID is insufficient on Unix,
+	// where a stopped child can remain as a zombie until Wait is called.
+	waitDone := make(chan struct{})
+	go func() {
+		_, _ = cmd.Process.Wait()
+		close(waitDone)
+	}()
 	state := workerDiskState{State: State{ID: id, Profile: name, PID: cmd.Process.Pid, Status: StatusStarting, StartedAt: m.now(), LastUsedAt: m.now()}, Endpoint: endpoint}
 	if err = m.writeState(state, token); err != nil {
 		_ = cmd.Process.Kill()
+		<-waitDone
 		return State{}, err
 	}
 	encErr := make(chan error, 1)
@@ -189,6 +197,7 @@ func (m *RuntimeManager) Start(ctx context.Context, name string) (State, error) 
 	}()
 	if err := <-encErr; err != nil {
 		_ = cmd.Process.Kill()
+		<-waitDone
 		m.cleanup(state)
 		return State{}, err
 	}
@@ -202,12 +211,14 @@ func (m *RuntimeManager) Start(ctx context.Context, name string) (State, error) 
 		case <-ctx.Done():
 			timer.Stop()
 			_ = cmd.Process.Kill()
+			<-waitDone
 			m.cleanup(state)
 			return State{}, ctx.Err()
 		case <-timer.C:
 		}
 	}
 	_ = cmd.Process.Kill()
+	<-waitDone
 	m.cleanup(state)
 	return State{}, sshError(CodeWorkerUnavailable, "SSH worker did not become ready", 3, nil)
 }
@@ -325,6 +336,23 @@ func (m *RuntimeManager) Detach(ctx context.Context, id string) (State, error) {
 	return m.control(ctx, id, "detach", "")
 }
 func (m *RuntimeManager) Exec(ctx context.Context, id, command string) (ExecResult, error) {
+	return m.execCommand(ctx, id, command)
+}
+
+// ExecArgs preserves command-line argument boundaries while producing the
+// single command string required by the SSH exec channel.
+func (m *RuntimeManager) ExecArgs(ctx context.Context, id string, args []string) (ExecResult, error) {
+	if len(args) == 0 {
+		return ExecResult{}, sshError(CodeConfigInvalid, "command is required", 2, nil)
+	}
+	quoted := make([]string, len(args))
+	for i, arg := range args {
+		quoted[i] = "'" + strings.ReplaceAll(arg, "'", "'\\''") + "'"
+	}
+	return m.execCommand(ctx, id, strings.Join(quoted, " "))
+}
+
+func (m *RuntimeManager) execCommand(ctx context.Context, id, command string) (ExecResult, error) {
 	state, err := m.lookup(id)
 	if err != nil {
 		if found, ok := m.find(id); ok {
@@ -555,7 +583,16 @@ type workerRuntime struct {
 	Idle       time.Duration
 	ShellMu    sync.Mutex
 	Shell      Shell
+	AttachConn net.Conn
 	Forwarders []io.Closer
+	Clock      func() time.Time
+}
+
+func (w *workerRuntime) now() time.Time {
+	if w.Clock != nil {
+		return w.Clock()
+	}
+	return time.Now()
 }
 
 func RunWorker(ctx context.Context, r io.Reader) error {
@@ -575,7 +612,8 @@ func RunWorker(ctx context.Context, r io.Reader) error {
 	}
 	defer listener.Close()
 	_ = os.Chmod(boot.Endpoint, 0600)
-	runtime := &workerRuntime{State: workerDiskState{State: State{ID: boot.ID, Profile: boot.Name, PID: os.Getpid(), Status: StatusReady, StartedAt: time.Now(), LastUsedAt: time.Now(), Forwardings: append([]Forwarding(nil), boot.Profile.Forwardings...)}, Endpoint: boot.Endpoint}, Token: boot.Token, Conn: conn, Runtime: boot.Runtime, LastUsed: time.Now(), Listener: listener, Idle: boot.Profile.IdleTimeout}
+	now := time.Now()
+	runtime := &workerRuntime{State: workerDiskState{State: State{ID: boot.ID, Profile: boot.Name, PID: os.Getpid(), Status: StatusReady, StartedAt: now, LastUsedAt: now, Forwardings: append([]Forwarding(nil), boot.Profile.Forwardings...)}, Endpoint: boot.Endpoint}, Token: boot.Token, Conn: conn, Runtime: boot.Runtime, LastUsed: now, Listener: listener, Idle: boot.Profile.IdleTimeout, Clock: time.Now}
 	digest := sha256.Sum256([]byte(boot.Token))
 	runtime.State.TokenDigest = hex.EncodeToString(digest[:])
 	if fc, ok := conn.(ForwardingConnection); ok {
@@ -650,13 +688,17 @@ func (w *workerRuntime) handle(ctx context.Context, c net.Conn) {
 	case "attach":
 		res.Error = sshError(CodeSessionAttached, "session attach is handled by the stream path", 3, nil)
 	case "detach":
+		attached := w.AttachConn
 		w.Attached = false
 		w.State.Attached = false
 		w.State.Status = StatusDetached
-		w.LastUsed = time.Now()
+		w.LastUsed = w.now()
 		w.State.LastUsedAt = w.LastUsed
 		w.expireAt()
 		_ = w.save()
+		if attached != nil {
+			_ = attached.Close()
+		}
 		res.Data, _ = json.Marshal(w.State.State)
 	case "resize":
 		var size struct{ Cols, Rows uint32 }
@@ -701,22 +743,28 @@ func (w *workerRuntime) handle(ctx context.Context, c net.Conn) {
 			res.Data, _ = json.Marshal(out)
 		}
 	case "drain":
-		if w.Active > 0 {
-			res.Error = sshError(CodeSessionBusy, "active exec did not finish", 3, nil)
-		} else {
-			w.Draining = true
-			w.State.Status = StatusDraining
-			_ = w.save()
-			res.Data, _ = json.Marshal(w.State.State)
-		}
-	case "stop":
-		if w.Active > 0 {
-			res.Error = sshError(CodeSessionBusy, "active exec did not finish", 3, nil)
-			break
-		}
 		w.Draining = true
 		w.State.Status = StatusDraining
 		_ = w.save()
+		w.Mu.Unlock()
+		err := w.waitIdle(ctx)
+		w.Mu.Lock()
+		if err != nil {
+			res.Error = errorValue(err)
+		} else {
+			res.Data, _ = json.Marshal(w.State.State)
+		}
+	case "stop":
+		w.Draining = true
+		w.State.Status = StatusDraining
+		_ = w.save()
+		w.Mu.Unlock()
+		err := w.waitIdle(ctx)
+		w.Mu.Lock()
+		if err != nil {
+			res.Error = errorValue(err)
+			break
+		}
 		res.Data = []byte(`{}`)
 		go func() {
 			w.ShellMu.Lock()
@@ -753,8 +801,37 @@ func (w *workerRuntime) handle(ctx context.Context, c net.Conn) {
 	_ = WriteFrame(c, res)
 }
 
+func (w *workerRuntime) waitIdle(ctx context.Context) error {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		w.Mu.Lock()
+		active := w.Active
+		w.Mu.Unlock()
+		if active == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return sshError(CodeSessionBusy, "active work did not finish before stop", 3, ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
 func (w *workerRuntime) handleAttach(ctx context.Context, c net.Conn, req IPCRequest) {
 	var shell Shell
+	var size struct{ Cols, Rows uint32 }
+	if len(req.Args) > 0 && json.Unmarshal(req.Args, &size) != nil {
+		_ = WriteFrame(c, IPCResponse{Version: 1, ID: req.ID, Error: sshError(CodeWorkerUnavailable, "invalid attach arguments", 2, nil)})
+		return
+	}
+	if size.Cols == 0 {
+		size.Cols = 80
+	}
+	if size.Rows == 0 {
+		size.Rows = 24
+	}
 	w.Mu.Lock()
 	if w.Attached {
 		res := IPCResponse{Version: 1, ID: req.ID, Error: sshError(CodeSessionAttached, "session is already attached", 3, nil)}
@@ -766,7 +843,7 @@ func (w *workerRuntime) handleAttach(ctx context.Context, c net.Conn, req IPCReq
 	if w.Shell == nil {
 		if ic, ok := w.Conn.(InteractiveConnection); ok {
 			var err error
-			w.Shell, err = ic.OpenShell(ctx, 80, 24)
+			w.Shell, err = ic.OpenShell(ctx, size.Cols, size.Rows)
 			if err != nil {
 				w.ShellMu.Unlock()
 				w.Mu.Unlock()
@@ -783,6 +860,7 @@ func (w *workerRuntime) handleAttach(ctx context.Context, c net.Conn, req IPCReq
 	shell = w.Shell
 	w.ShellMu.Unlock()
 	w.Attached = true
+	w.AttachConn = c
 	w.State.Attached = true
 	w.State.Status = StatusAttached
 	w.State.ExpiresAt = nil
@@ -791,18 +869,47 @@ func (w *workerRuntime) handleAttach(ctx context.Context, c net.Conn, req IPCReq
 	// The response is the only framed control message. The remainder of this
 	// connection is an unframed bidirectional PTY byte stream.
 	_ = WriteFrame(c, IPCResponse{Version: 1, ID: req.ID, Data: json.RawMessage(`{"attached":true}`)})
-	left := make(chan error, 2)
-	go func() { _, e := io.Copy(shell, c); left <- e }()
-	go func() { _, e := io.Copy(c, shell); left <- e }()
+	localDone := make(chan error, 1)
+	remoteDone := make(chan error, 1)
+	go func() { _, e := io.Copy(shell, c); localDone <- e }()
+	go func() { _, e := io.Copy(c, shell); remoteDone <- e }()
+	if stderr := shell.Stderr(); stderr != nil {
+		go func() { _, e := io.Copy(c, stderr); remoteDone <- e }()
+	}
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- shell.Wait() }()
+	remoteLost := false
 	select {
-	case <-left:
+	case <-localDone:
+		// Local EOF is a detach. Keep the remote PTY and allow a later attach.
 	case <-ctx.Done():
+		// Cancellation is local detach as well. The worker owns the remote shell.
+	case <-remoteDone:
+		remoteLost = true
+	case waitErr := <-waitDone:
+		remoteLost = true
+		if waitErr == nil {
+			w.Mu.Lock()
+			w.State.LastError = string(CodeSessionLost)
+			w.Mu.Unlock()
+		}
 	}
 	w.Mu.Lock()
 	w.Attached = false
+	w.AttachConn = nil
 	w.State.Attached = false
-	w.State.Status = StatusDetached
-	w.LastUsed = time.Now()
+	if remoteLost {
+		w.State.Status = StatusLost
+		w.ShellMu.Lock()
+		if w.Shell == shell {
+			w.Shell = nil
+		}
+		w.ShellMu.Unlock()
+		_ = shell.Close()
+	} else {
+		w.State.Status = StatusDetached
+	}
+	w.LastUsed = w.now()
 	w.State.LastUsedAt = w.LastUsed
 	w.expireAt()
 	_ = w.save()
@@ -840,6 +947,18 @@ func startForwardWithRetry(ctx context.Context, fc ForwardingConnection, profile
 		var handle io.Closer
 		handle, err = fc.StartForward(ctx, f)
 		if err == nil {
+			if signal, ok := handle.(interface{ Done() <-chan struct{} }); ok && profile.AutoReconnect && limit > 0 {
+				failed := signal.Done()
+				wrapper := &reconnectingForward{current: handle, failed: failed, connector: fc, profile: profile, forwarding: f, ctx: ctx}
+				go func() {
+					select {
+					case <-failed:
+						wrapper.reconnect()
+					case <-ctx.Done():
+					}
+				}()
+				return wrapper, nil
+			}
 			return handle, nil
 		}
 		if attempt < limit {
@@ -858,6 +977,76 @@ func startForwardWithRetry(ctx context.Context, fc ForwardingConnection, profile
 	}
 	return nil, sshError(CodeConnectFailed, "forwarding exhausted reconnect attempts", 3, err)
 }
+
+type reconnectingForward struct {
+	mu         sync.Mutex
+	current    io.Closer
+	failed     <-chan struct{}
+	connector  ForwardingConnection
+	profile    Profile
+	forwarding Forwarding
+	ctx        context.Context
+	closed     bool
+}
+
+func (f *reconnectingForward) Close() error {
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return nil
+	}
+	f.closed = true
+	current := f.current
+	f.mu.Unlock()
+	return current.Close()
+}
+
+func (f *reconnectingForward) Done() <-chan struct{} { return f.failed }
+
+func (f *reconnectingForward) reconnect() {
+	limit := f.profile.ReconnectLimit
+	backoff := f.profile.ReconnectBackoff
+	if backoff <= 0 {
+		backoff = 2 * time.Second
+	}
+	for attempt := 0; attempt < limit; attempt++ {
+		timer := time.NewTimer(backoff)
+		select {
+		case <-f.ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		f.mu.Lock()
+		if f.closed {
+			f.mu.Unlock()
+			return
+		}
+		current := f.current
+		f.mu.Unlock()
+		_ = current.Close()
+		next, err := f.connector.StartForward(f.ctx, f.forwarding)
+		if err == nil {
+			f.mu.Lock()
+			f.current = next
+			if updated, ok := next.(interface{ Done() <-chan struct{} }); ok {
+				f.failed = updated.Done()
+				failed := f.failed
+				f.mu.Unlock()
+				go func() {
+					select {
+					case <-failed:
+						f.reconnect()
+					case <-f.ctx.Done():
+					}
+				}()
+				return
+			}
+			f.mu.Unlock()
+			return
+		}
+	}
+}
 func (w *workerRuntime) reaper(ctx context.Context, idle time.Duration, done <-chan struct{}) {
 	if idle == 0 {
 		return
@@ -873,9 +1062,9 @@ func (w *workerRuntime) reaper(ctx context.Context, idle time.Duration, done <-c
 			return
 		case <-done:
 			return
-		case now := <-ticker.C:
+		case <-ticker.C:
 			w.Mu.Lock()
-			expired := !w.Attached && w.Active == 0 && len(w.State.Forwardings) == 0 && w.State.ExpiresAt != nil && !now.Before(*w.State.ExpiresAt)
+			expired := !w.Attached && w.Active == 0 && len(w.State.Forwardings) == 0 && w.State.ExpiresAt != nil && !w.now().Before(*w.State.ExpiresAt)
 			w.Mu.Unlock()
 			if expired {
 				w.Mu.Lock()
