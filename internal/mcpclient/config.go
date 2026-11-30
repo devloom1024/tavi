@@ -256,15 +256,6 @@ func (c *Config) Resolve(name string) (Resolved, error) {
 		}
 	}
 	if runtime.GOOS != "windows" && server.Command != "" {
-		// A stdio server sees its configured working directory, even when
-		// the caller moves between directories that reuse the connection.
-		env["PWD"] = server.Cwd
-	}
-	if runtime.GOOS != "windows" && server.Command != "" {
-		// Keep the inherited PWD aligned with the stdio server's working directory.
-		env["PWD"] = server.Cwd
-	}
-	if runtime.GOOS != "windows" && server.Command != "" {
 		// Keep the inherited PWD aligned with the stdio server's working directory.
 		env["PWD"] = server.Cwd
 	}
