@@ -3,6 +3,8 @@ package cmd
 import (
 	"context"
 	"io"
+	"os"
+	"path/filepath"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -27,6 +29,20 @@ func NewRootCmd() *cobra.Command {
 	root.CompletionOptions.DisableDefaultCmd = true
 	worker := &cobra.Command{Use: "__ssh_worker", Hidden: true, Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return sshclient.RunWorker(c.Context(), c.InOrStdin()) }}
 	root.AddCommand(worker)
+	brokerRuntime := ""
+	broker := &cobra.Command{Use: "__ssh_broker", Hidden: true, Args: cobra.NoArgs,
+		RunE: func(c *cobra.Command, _ []string) error {
+			if brokerRuntime == "" {
+				brokerRuntime = os.Getenv("TAVI_SSH_RUNTIME_DIR")
+				if brokerRuntime == "" {
+					brokerRuntime = filepath.Join(os.TempDir(), "tavi-ssh")
+				}
+			}
+			return sshclient.RunCredentialBroker(c.Context(), brokerRuntime, sshclient.SystemKeychain{})
+		},
+	}
+	broker.Flags().StringVar(&brokerRuntime, "runtime", "", "SSH runtime directory")
+	root.AddCommand(broker)
 	mvn := newMavenCommand(&dryRun)
 	root.Flags().BoolVar(&dryRun, "dry-run", false, "Preview Maven execution; use before mvn")
 	checkRootFlags := func(c *cobra.Command, _ []string) error {

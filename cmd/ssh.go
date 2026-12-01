@@ -1,11 +1,13 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"tavi/internal/sshclient"
@@ -18,7 +20,14 @@ func newSSHCommand() *cobra.Command {
 	if runtimeDir == "" {
 		runtimeDir = filepath.Join(os.TempDir(), "tavi-ssh")
 	}
-	broker := sshclient.NewCredentialBrokerWithRuntime(sshclient.SystemKeychain{}, 0, runtimeDir)
+	broker := sshclient.NewRemoteCredentialBroker(sshclient.SystemKeychain{}, 0, runtimeDir)
+	ensureBroker := func(ctx context.Context) {
+		if strings.HasSuffix(os.Args[0], ".test") {
+			return
+		}
+		binary, _ := os.Executable()
+		_ = sshclient.EnsureCredentialBroker(ctx, runtimeDir, binary)
+	}
 	root := &cobra.Command{Use: "ssh", Short: "Manage SSH connection sessions"}
 	root.PersistentFlags().StringVar(&configPath, "config", "", "SSH TOML configuration")
 	root.PersistentFlags().BoolVar(&jsonMode, "json", false, "Output structured JSON")
@@ -48,6 +57,7 @@ func newSSHCommand() *cobra.Command {
 		return &sshclient.Config{Path: path, Groups: map[string]sshclient.Group{}, Connections: map[string]sshclient.Profile{}}, nil
 	}
 	manager := func(cfg *sshclient.Config) *sshclient.RuntimeManager {
+		ensureBroker(context.Background())
 		return sshclient.NewRuntimeManager(cfg, broker, os.Getenv("TAVI_SSH_RUNTIME_DIR"), "")
 	}
 	output := func(cmd *cobra.Command, value any) error {
@@ -224,10 +234,12 @@ func newSSHCommand() *cobra.Command {
 
 	authCmd := &cobra.Command{Use: "auth"}
 	authCmd.AddCommand(&cobra.Command{Use: "status", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		ensureBroker(cmd.Context())
 		return output(cmd, map[string]any{"running": true, "credentials": broker.Status()})
 	}})
 	var unlockProfile string
 	authUnlock := &cobra.Command{Use: "unlock", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		ensureBroker(cmd.Context())
 		if unlockProfile == "" {
 			return &sshclient.Error{Code: sshclient.CodeCredentialRequired, Message: "--profile is required", Exit: 2}
 		}
@@ -239,10 +251,12 @@ func newSSHCommand() *cobra.Command {
 	authUnlock.Flags().StringVar(&unlockProfile, "profile", "", "profile to unlock")
 	authCmd.AddCommand(authUnlock)
 	authCmd.AddCommand(&cobra.Command{Use: "lock", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		ensureBroker(cmd.Context())
 		broker.Lock()
 		return output(cmd, map[string]any{"locked": true})
 	}})
 	authCmd.AddCommand(&cobra.Command{Use: "clear PROFILE", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		ensureBroker(cmd.Context())
 		cfg, err := load()
 		if err != nil {
 			return err

@@ -1,6 +1,7 @@
 package sshclient
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -47,6 +48,7 @@ type CredentialBroker struct {
 	cache    map[string]Credential
 	TTL      time.Duration
 	runtime  string
+	remote   string
 }
 
 func NewCredentialBroker(keychain Keychain, ttl time.Duration) *CredentialBroker {
@@ -58,6 +60,12 @@ func NewCredentialBrokerWithRuntime(keychain Keychain, ttl time.Duration, runtim
 		ttl = DefaultCredential
 	}
 	return &CredentialBroker{keychain: keychain, cache: map[string]Credential{}, TTL: ttl, clock: time.Now, runtime: runtimeDir}
+}
+
+func NewRemoteCredentialBroker(keychain Keychain, ttl time.Duration, runtimeDir string) *CredentialBroker {
+	b := NewCredentialBrokerWithRuntime(keychain, ttl, runtimeDir)
+	b.remote = brokerSocket(runtimeDir)
+	return b
 }
 func (b *CredentialBroker) now() time.Time {
 	if b.clock != nil {
@@ -71,6 +79,16 @@ func (b *CredentialBroker) SetClock(clock func() time.Time) {
 	b.mu.Unlock()
 }
 func (b *CredentialBroker) Get(profile string) (Credential, error) {
+	if b.remote != "" {
+		response, err := b.remoteCall(context.Background(), brokerRPCRequest{Method: "get", Profile: profile, TTL: b.TTL})
+		if err == nil {
+			return response.Credential, nil
+		}
+		var typed *Error
+		if errors.As(err, &typed) {
+			return Credential{}, typed
+		}
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := b.now()
@@ -121,6 +139,16 @@ func (b *CredentialBroker) UseFor(profile string, ttl time.Duration) (Credential
 // keychain, allowing a later CLI process to reuse the unlocked profile without
 // recovering plaintext from disk.
 func (b *CredentialBroker) Unlock(profile string) (Credential, error) {
+	if b.remote != "" {
+		response, err := b.remoteCall(context.Background(), brokerRPCRequest{Method: "unlock", Profile: profile, TTL: b.TTL})
+		if err == nil {
+			return response.Credential, nil
+		}
+		var typed *Error
+		if errors.As(err, &typed) {
+			return Credential{}, typed
+		}
+	}
 	c, err := b.Use(profile)
 	if err != nil {
 		return Credential{}, err
@@ -157,6 +185,9 @@ func (b *CredentialBroker) use(profile string, ttl time.Duration) (Credential, e
 	return c, nil
 }
 func (b *CredentialBroker) Lock() {
+	if b.remote != "" {
+		_, _ = b.remoteCall(context.Background(), brokerRPCRequest{Method: "lock"})
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.cache = map[string]Credential{}
@@ -168,6 +199,16 @@ func (b *CredentialBroker) Lock() {
 	}
 }
 func (b *CredentialBroker) Clear(profile string) error {
+	if b.remote != "" {
+		if _, err := b.remoteCall(context.Background(), brokerRPCRequest{Method: "clear", Profile: profile}); err == nil {
+			return nil
+		} else {
+			var typed *Error
+			if errors.As(err, &typed) {
+				return typed
+			}
+		}
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.cache, profile)
@@ -182,6 +223,11 @@ func (b *CredentialBroker) Clear(profile string) error {
 	return nil
 }
 func (b *CredentialBroker) Status() []CredentialStatus {
+	if b.remote != "" {
+		if response, err := b.remoteCall(context.Background(), brokerRPCRequest{Method: "status"}); err == nil {
+			return response.Statuses
+		}
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := b.now()

@@ -252,5 +252,6 @@
   "编辑器配置 %q 中的 %s 路径需要是绝对路径: %q": "editor configuration %q: %s path must be absolute: %q",
   "用户目录需要是绝对路径: %q": "user home directory must be absolute: %q",
   "保存编辑器配置 %q: %w": "save editor configuration %q: %w",
-  "无法锁定编辑器配置: %w": "lock editor configuration: %w"
+  "无法锁定编辑器配置: %w": "lock editor configuration: %w",
+  "SSH runtime directory": "SSH runtime directory"
 }
