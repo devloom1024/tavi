@@ -229,6 +229,40 @@ func (m *RuntimeManager) Connect(ctx context.Context, name string) (State, error
 	}
 	return m.Attach(ctx, s.ID)
 }
+
+// ConnectStream is the public stream-oriented lifecycle entry point. Connect
+// remains the metadata attach operation for callers that only need a session
+// reservation, while this method performs the authenticated bidirectional PTY
+// upgrade in one operation.
+func (m *RuntimeManager) ConnectStream(ctx context.Context, name string, local io.ReadWriteCloser, cols, rows uint32) (State, error) {
+	s, err := m.Start(ctx, name)
+	if err != nil {
+		return State{}, err
+	}
+	if err = m.AttachStream(ctx, s.ID, local, cols, rows); err != nil {
+		return State{}, err
+	}
+	return m.AttachState(ctx, s.ID)
+}
+
+// ConnectWithStream is the explicit stream variant of Connect.
+func (m *RuntimeManager) ConnectWithStream(ctx context.Context, name string, local io.ReadWriteCloser, cols, rows uint32) (State, error) {
+	return m.ConnectStream(ctx, name, local, cols, rows)
+}
+
+// AttachStreamState performs the public attach lifecycle and returns the
+// resulting state after the PTY stream closes.
+func (m *RuntimeManager) AttachStreamState(ctx context.Context, id string, local io.ReadWriteCloser, cols, rows uint32) (State, error) {
+	if err := m.AttachStream(ctx, id, local, cols, rows); err != nil {
+		return State{}, err
+	}
+	return m.AttachState(ctx, id)
+}
+
+// AttachWithStream is the explicit stream variant of Attach.
+func (m *RuntimeManager) AttachWithStream(ctx context.Context, id string, local io.ReadWriteCloser, cols, rows uint32) (State, error) {
+	return m.AttachStreamState(ctx, id, local, cols, rows)
+}
 func (m *RuntimeManager) List(ctx context.Context) ([]State, error) {
 	if err := m.ensureRuntime(); err != nil {
 		return nil, err
@@ -575,24 +609,29 @@ func killRuntime(pid int) error {
 }
 
 type workerRuntime struct {
-	State      workerDiskState
-	Token      string
-	Conn       Connection
-	Runtime    string
-	LastUsed   time.Time
-	Active     int
-	Attached   bool
-	Draining   bool
-	Mu         sync.Mutex
-	Listener   net.Listener
-	Idle       time.Duration
-	ShellMu    sync.Mutex
-	Shell      Shell
-	AttachConn net.Conn
-	AttachGen  uint64
-	ShellWait  bool
-	Forwarders []io.Closer
-	Clock      func() time.Time
+	State       workerDiskState
+	Token       string
+	Conn        Connection
+	Runtime     string
+	LastUsed    time.Time
+	Active      int
+	Attached    bool
+	Draining    bool
+	Mu          sync.Mutex
+	Listener    net.Listener
+	Idle        time.Duration
+	ShellMu     sync.Mutex
+	Shell       Shell
+	AttachConn  net.Conn
+	AttachGen   uint64
+	ShellWait   bool
+	ShellPump   bool
+	OutputMu    sync.Mutex
+	StreamMu    sync.Mutex
+	Output      []byte
+	OutputLimit int
+	Forwarders  []io.Closer
+	Clock       func() time.Time
 }
 
 func (w *workerRuntime) now() time.Time {
@@ -729,6 +768,7 @@ func (w *workerRuntime) handle(ctx context.Context, c net.Conn) {
 				break
 			}
 			w.startShellWaiter(w.Shell)
+			w.startShellOutput(w.Shell)
 		}
 		w.ShellMu.Unlock()
 		w.Attached = true
@@ -754,6 +794,10 @@ func (w *workerRuntime) handle(ctx context.Context, c net.Conn) {
 		}
 		res.Data, _ = json.Marshal(w.State.State)
 	case "resize":
+		if w.State.Status == StatusLost {
+			res.Error = sshError(CodeSessionLost, "session is lost", 3, nil)
+			break
+		}
 		var size struct{ Cols, Rows uint32 }
 		if json.Unmarshal(req.Args, &size) != nil {
 			res.Error = sshError(CodeWorkerUnavailable, "invalid resize arguments", 2, nil)
@@ -770,7 +814,11 @@ func (w *workerRuntime) handle(ctx context.Context, c net.Conn) {
 			res.Data, _ = json.Marshal(w.State.State)
 		}
 	case "exec":
-		if w.Draining {
+		if w.State.Status == StatusLost {
+			res.Error = sshError(CodeSessionLost, "session is lost", 3, nil)
+			break
+		}
+		if w.Draining || w.State.Status == StatusDraining {
 			res.Error = sshError(CodeSessionBusy, "worker is draining", 3, nil)
 			break
 		}
@@ -825,34 +873,44 @@ func (w *workerRuntime) handle(ctx context.Context, c net.Conn) {
 			break
 		}
 		res.Data = []byte(`{}`)
+		forwarders := append([]io.Closer(nil), w.Forwarders...)
+		w.Forwarders = nil
+		w.State.Forwardings = nil
+		conn := w.Conn
+		listener := w.Listener
 		go func() {
 			w.ShellMu.Lock()
 			if w.Shell != nil {
 				_ = w.Shell.Close()
 			}
 			w.ShellMu.Unlock()
-			for _, f := range w.Forwarders {
+			for _, f := range forwarders {
 				_ = f.Close()
 			}
-			_ = w.Conn.Close()
-			_ = w.Listener.Close()
+			_ = conn.Close()
+			_ = listener.Close()
 		}()
 	case "kill":
 		w.Draining = true
 		w.State.Status = StatusDraining
 		_ = w.save()
 		res.Data = []byte(`{}`)
+		forwarders := append([]io.Closer(nil), w.Forwarders...)
+		w.Forwarders = nil
+		w.State.Forwardings = nil
+		conn := w.Conn
+		listener := w.Listener
 		go func() {
 			w.ShellMu.Lock()
 			if w.Shell != nil {
 				_ = w.Shell.Close()
 			}
 			w.ShellMu.Unlock()
-			for _, f := range w.Forwarders {
+			for _, f := range forwarders {
 				_ = f.Close()
 			}
-			_ = w.Conn.Close()
-			_ = w.Listener.Close()
+			_ = conn.Close()
+			_ = listener.Close()
 		}()
 	default:
 		res.Error = sshError(CodeWorkerUnavailable, "unknown worker method", 3, nil)
@@ -906,6 +964,7 @@ func (w *workerRuntime) startShellWaiter(shell Shell) {
 		w.ShellMu.Lock()
 		if w.Shell == shell {
 			w.Shell = nil
+			w.ShellPump = false
 		}
 		w.ShellMu.Unlock()
 		w.Attached = false
@@ -922,6 +981,62 @@ func (w *workerRuntime) startShellWaiter(shell Shell) {
 		}
 		_ = err
 	}()
+}
+
+func (w *workerRuntime) startShellOutput(shell Shell) {
+	if w.ShellPump {
+		return
+	}
+	w.ShellPump = true
+	if w.OutputLimit <= 0 {
+		w.OutputLimit = 64 * 1024
+	}
+	go w.pumpShellOutput(shell, shell)
+	if stderr := shell.Stderr(); stderr != nil {
+		go w.pumpShellOutput(shell, stderr)
+	}
+}
+
+func (w *workerRuntime) pumpShellOutput(shell Shell, reader io.Reader) {
+	buf := make([]byte, 4096)
+	for {
+		n, err := reader.Read(buf)
+		if n > 0 {
+			w.Mu.Lock()
+			conn := w.AttachConn
+			w.Mu.Unlock()
+			if conn == nil {
+				w.OutputMu.Lock()
+				w.Output = append(w.Output, buf[:n]...)
+				if len(w.Output) > w.OutputLimit {
+					w.Output = append([]byte(nil), w.Output[len(w.Output)-w.OutputLimit:]...)
+				}
+				w.OutputMu.Unlock()
+			}
+			if conn != nil {
+				w.StreamMu.Lock()
+				_, _ = conn.Write(buf[:n])
+				w.StreamMu.Unlock()
+			}
+		}
+		if err != nil {
+			return
+		}
+		w.ShellMu.Lock()
+		sameShell := w.Shell == shell
+		w.ShellMu.Unlock()
+		if !sameShell {
+			return
+		}
+	}
+}
+
+func (w *workerRuntime) takeOutput() []byte {
+	w.OutputMu.Lock()
+	defer w.OutputMu.Unlock()
+	data := append([]byte(nil), w.Output...)
+	w.Output = nil
+	return data
 }
 
 func (w *workerRuntime) waitIdle(ctx context.Context) error {
@@ -995,6 +1110,7 @@ func (w *workerRuntime) handleAttach(ctx context.Context, c net.Conn, req IPCReq
 	shell = w.Shell
 	if newShell {
 		w.startShellWaiter(shell)
+		w.startShellOutput(shell)
 	}
 	w.ShellMu.Unlock()
 	w.Attached = true
@@ -1009,12 +1125,13 @@ func (w *workerRuntime) handleAttach(ctx context.Context, c net.Conn, req IPCReq
 	// The response is the only framed control message. The remainder of this
 	// connection is an unframed bidirectional PTY byte stream.
 	_ = WriteFrame(c, IPCResponse{Version: 1, ID: req.ID, Data: json.RawMessage(`{"attached":true}`)})
+	w.StreamMu.Lock()
+	if buffered := w.takeOutput(); len(buffered) > 0 {
+		_, _ = c.Write(buffered)
+	}
+	w.StreamMu.Unlock()
 	localDone := make(chan error, 1)
 	go func() { _, e := io.Copy(shell, c); localDone <- e }()
-	go func() { _, _ = io.Copy(c, shell) }()
-	if stderr := shell.Stderr(); stderr != nil {
-		go func() { _, _ = io.Copy(c, stderr) }()
-	}
 	select {
 	case <-localDone:
 		// Local EOF is a detach. Keep the remote PTY and allow a later attach.
@@ -1044,7 +1161,7 @@ func errorValue(err error) *Error {
 	return sshError(CodeWorkerUnavailable, err.Error(), 3, err)
 }
 func (w *workerRuntime) expireAt() {
-	if w.State.Attached || w.Active > 0 || len(w.State.Forwardings) > 0 || w.State.Status == StatusDraining {
+	if w.State.Attached || w.Active > 0 || len(w.Forwarders) > 0 || w.State.Status == StatusDraining || w.State.Status == StatusLost {
 		w.State.ExpiresAt = nil
 		return
 	}
@@ -1190,8 +1307,16 @@ func (w *workerRuntime) markForwardLost(forwarding Forwarding) {
 	w.State.Status = StatusLost
 	w.State.LastError = string(CodeSessionLost)
 	w.State.ExpiresAt = nil
+	forwarders := append([]io.Closer(nil), w.Forwarders...)
+	w.Forwarders = nil
+	w.State.Forwardings = nil
+	conn := w.Conn
 	_ = w.save()
 	w.Mu.Unlock()
+	for _, f := range forwarders {
+		_ = f.Close()
+	}
+	_ = conn.Close()
 	_ = forwarding
 }
 func (w *workerRuntime) reaper(ctx context.Context, idle time.Duration, done <-chan struct{}) {
@@ -1211,12 +1336,14 @@ func (w *workerRuntime) reaper(ctx context.Context, idle time.Duration, done <-c
 			return
 		case <-ticker.C:
 			w.Mu.Lock()
-			if !w.Attached && w.Active == 0 && len(w.State.Forwardings) == 0 && w.State.ExpiresAt != nil && !w.now().Before(*w.State.ExpiresAt) {
+			if !w.Attached && w.Active == 0 && len(w.Forwarders) == 0 && w.State.ExpiresAt != nil && !w.now().Before(*w.State.ExpiresAt) {
 				w.State.Status = StatusDraining
 				w.State.ExpiresAt = nil
 				_ = w.save()
 				w.Draining = true
 				forwarders := append([]io.Closer(nil), w.Forwarders...)
+				w.Forwarders = nil
+				w.State.Forwardings = nil
 				conn := w.Conn
 				listener := w.Listener
 				w.Mu.Unlock()

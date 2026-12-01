@@ -3,11 +3,11 @@ package sshclient
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 )
@@ -33,6 +33,11 @@ type CredentialStatus struct {
 	Reference string        `json:"reference"`
 	ExpiresAt time.Time     `json:"expiresAt"`
 	Remaining time.Duration `json:"remaining"`
+}
+
+type unlockMarker struct {
+	Profile   string    `json:"profile"`
+	ExpiresAt time.Time `json:"expiresAt"`
 }
 
 type CredentialBroker struct {
@@ -127,7 +132,8 @@ func (b *CredentialBroker) Unlock(profile string) (Credential, error) {
 		if err := os.Chmod(b.runtime, 0700); err != nil {
 			return Credential{}, err
 		}
-		if err := os.WriteFile(b.unlockPath(profile), []byte(profile+"\n"), 0600); err != nil {
+		marker, _ := json.Marshal(unlockMarker{Profile: profile, ExpiresAt: b.now().Add(b.TTL)})
+		if err := os.WriteFile(b.unlockPath(profile), marker, 0600); err != nil {
 			return Credential{}, err
 		}
 	}
@@ -198,10 +204,13 @@ func (b *CredentialBroker) Status() []CredentialStatus {
 			if err != nil {
 				continue
 			}
-			profile := string(data)
-			profile = strings.TrimSuffix(profile, "\n")
-			if profile != "" && !known[profile] {
-				out = append(out, CredentialStatus{Profile: profile, Reference: profile})
+			var marker unlockMarker
+			if json.Unmarshal(data, &marker) != nil || marker.Profile == "" || (!marker.ExpiresAt.IsZero() && !now.Before(marker.ExpiresAt)) {
+				_ = os.Remove(path)
+				continue
+			}
+			if !known[marker.Profile] {
+				out = append(out, CredentialStatus{Profile: marker.Profile, Reference: marker.Profile, ExpiresAt: marker.ExpiresAt, Remaining: marker.ExpiresAt.Sub(now)})
 			}
 		}
 	}

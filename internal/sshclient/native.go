@@ -88,7 +88,13 @@ func (c NativeConnector) Connect(ctx context.Context, p Profile, credential Cred
 		}
 		return nil, sshError(CodeConnectFailed, "SSH handshake failed", 3, err)
 	}
-	return &nativeConnection{client: ssh.NewClient(cc, chans, reqs), connector: c, profile: p, credential: credential}, nil
+	client := ssh.NewClient(cc, chans, reqs)
+	lost := make(chan struct{})
+	go func() {
+		_ = client.Wait()
+		close(lost)
+	}()
+	return &nativeConnection{client: client, lost: lost, connector: c, profile: p, credential: credential}, nil
 }
 func (c NativeConnector) timeout() time.Duration {
 	if c.Timeout > 0 {
@@ -155,6 +161,7 @@ func nativeAuth(p Profile, credential Credential, socket, taviSocket string) ([]
 type nativeConnection struct {
 	mu         sync.Mutex
 	client     *ssh.Client
+	lost       chan struct{}
 	connector  NativeConnector
 	profile    Profile
 	credential Credential
@@ -172,6 +179,7 @@ func (c *nativeConnection) Reconnect(ctx context.Context) error {
 	c.mu.Lock()
 	old := c.client
 	c.client = connected.client
+	c.lost = connected.lost
 	c.mu.Unlock()
 	if old != nil {
 		_ = old.Close()
@@ -197,7 +205,6 @@ func (c *nativeConnection) Exec(ctx context.Context, command string) (ExecResult
 	case err = <-done:
 	case <-ctx.Done():
 		_ = session.Close()
-		<-done
 		return ExecResult{}, sshError(CodeExecUnknown, "SSH command outcome is unknown", 3, ctx.Err())
 	}
 	result := ExecResult{Stdout: stdout.Bytes(), Stderr: stderr.Bytes(), ExitCode: 0}
@@ -295,7 +302,23 @@ func (c *nativeConnection) StartForward(ctx context.Context, f Forwarding) (io.C
 	var listener net.Listener
 	var err error
 	if f.Kind == "remote" {
-		listener, err = c.client.Listen("tcp", f.Listen)
+		c.mu.Lock()
+		client := c.client
+		lost := c.lost
+		c.mu.Unlock()
+		listener, err = client.Listen("tcp", f.Listen)
+		if err != nil {
+			return nil, sshError(CodeConnectFailed, "cannot listen for SSH forwarding", 3, err)
+		}
+		forward := &nativeForward{listener: listener, done: make(chan struct{}), failed: make(chan struct{})}
+		go func() {
+			select {
+			case <-lost:
+				forward.fail()
+			case <-forward.done:
+			}
+		}()
+		return c.serveForward(ctx, f, forward), nil
 	} else {
 		listener, err = net.Listen("tcp", f.Listen)
 	}
@@ -303,19 +326,24 @@ func (c *nativeConnection) StartForward(ctx context.Context, f Forwarding) (io.C
 		return nil, sshError(CodeConnectFailed, "cannot listen for SSH forwarding", 3, err)
 	}
 	forward := &nativeForward{listener: listener, done: make(chan struct{}), failed: make(chan struct{})}
+	return c.serveForward(ctx, f, forward), nil
+}
+
+func (c *nativeConnection) serveForward(ctx context.Context, f Forwarding, forward *nativeForward) io.Closer {
 	go func() {
 		for {
-			client, err := listener.Accept()
+			local, err := forward.listener.Accept()
 			if err != nil {
 				forward.fail()
 				return
 			}
 			go func() {
-				defer client.Close()
+				defer local.Close()
+				var targetErr error
 				target := f.Target
 				if f.Kind == "dynamic" {
-					target, err = readSOCKS5Target(client)
-					if err != nil {
+					target, targetErr = readSOCKS5Target(local)
+					if targetErr != nil {
 						return
 					}
 				}
@@ -324,25 +352,24 @@ func (c *nativeConnection) StartForward(ctx context.Context, f Forwarding) (io.C
 					// The SSH server accepted this connection on the remote
 					// listener. The destination is a service reachable from the
 					// local machine running Tavi.
-					remote, err = net.Dial("tcp", target)
+					remote, targetErr = net.Dial("tcp", target)
 				} else {
 					c.mu.Lock()
 					client := c.client
 					c.mu.Unlock()
-					remote, err = client.Dial("tcp", target)
+					remote, targetErr = client.Dial("tcp", target)
 				}
-				if err != nil {
-					forward.fail()
+				if targetErr != nil {
 					return
 				}
 				defer remote.Close()
 				if f.Kind == "dynamic" {
-					if _, err = client.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+					if _, targetErr = local.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); targetErr != nil {
 						return
 					}
 				}
-				go io.Copy(remote, client)
-				io.Copy(client, remote)
+				go io.Copy(remote, local)
+				_, _ = io.Copy(local, remote)
 			}()
 		}
 	}()
@@ -353,7 +380,7 @@ func (c *nativeConnection) StartForward(ctx context.Context, f Forwarding) (io.C
 		case <-forward.done:
 		}
 	}()
-	return forward, nil
+	return forward
 }
 
 func readSOCKS5Target(conn net.Conn) (string, error) {
