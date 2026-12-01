@@ -31,6 +31,19 @@ func UserPath(dir, name string) string {
 	return filepath.Join(base, "tavi", name)
 }
 
+// UserStatePath is the destination for user-scoped persistent state.
+// Tavi applies the XDG state directory convention on every platform.
+func UserStatePath(dir, name string) string {
+	base := os.Getenv("XDG_STATE_HOME")
+	if !filepath.IsAbs(base) {
+		if !filepath.IsAbs(dir) {
+			return ""
+		}
+		base = filepath.Join(dir, ".local", "state")
+	}
+	return filepath.Join(base, "tavi", name)
+}
+
 // UserConfig selects the user settings file or the first system default.
 func UserConfig(dir, name string) (string, error) {
 	primary := UserPath(dir, name)

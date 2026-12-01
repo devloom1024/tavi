@@ -54,6 +54,13 @@ func (e *Error) ExitCode() int {
 	return e.Exit
 }
 
+func (e *Error) LoggingCode() string {
+	if e == nil {
+		return ""
+	}
+	return string(e.Code)
+}
+
 func sshError(code Code, message string, exit int, cause error) *Error {
 	return &Error{Code: code, Message: message, Exit: exit, Cause: cause}
 }

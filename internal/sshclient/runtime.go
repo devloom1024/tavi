@@ -16,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"tavi/internal/logging"
 )
 
 type RuntimeManager struct {
@@ -161,6 +163,11 @@ func (m *RuntimeManager) Start(ctx context.Context, name string) (State, error) 
 	if err != nil {
 		return State{}, err
 	}
+	logger := logging.FromContext(ctx)
+	if logger != nil {
+		logger = logger.WithComponent("ssh-runtime")
+		logger.Event(ctx, "info", "session.starting", "SSH session is starting", "started", map[string]any{"profile": name})
+	}
 	unlock, err := m.profileLock(ctx, name)
 	if err != nil {
 		return State{}, err
@@ -168,6 +175,9 @@ func (m *RuntimeManager) Start(ctx context.Context, name string) (State, error) 
 	defer unlock()
 	if old, ok := m.find(name); ok {
 		if live, e := m.ping(ctx, old); e == nil {
+			if logger != nil {
+				logger.Event(ctx, "info", "session.ready", "SSH session is already ready", "success", map[string]any{"profile": name, "session_id": live.ID, "reused": true})
+			}
 			return live, nil
 		} else if processAliveRuntime(old.PID) {
 			return State{}, sshError(CodeWorkerUnavailable, "worker is alive but not responding", 3, e)
@@ -185,6 +195,9 @@ func (m *RuntimeManager) Start(ctx context.Context, name string) (State, error) 
 		return State{}, err
 	}
 	cmd := exec.Command(m.Binary, "__ssh_worker")
+	if requestID := logging.RequestID(ctx); requestID != "" {
+		cmd.Env = append(os.Environ(), "TAVI_REQUEST_ID="+requestID)
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return State{}, err
@@ -232,6 +245,9 @@ func (m *RuntimeManager) Start(ctx context.Context, name string) (State, error) 
 	deadline := m.now().Add(m.StartTimeout)
 	for m.now().Before(deadline) {
 		if live, e := m.ping(startCtx, state); e == nil {
+			if logger != nil {
+				logger.Event(ctx, "info", "session.ready", "SSH session is ready", "success", map[string]any{"profile": name, "session_id": live.ID, "duration_ms": time.Since(state.StartedAt).Milliseconds()})
+			}
 			return live, nil
 		}
 		timer := time.NewTimer(25 * time.Millisecond)
@@ -353,6 +369,11 @@ func (m *RuntimeManager) Resize(ctx context.Context, id string, cols, rows uint3
 // bidirectional PTY stream after the framed response. The worker keeps the
 // remote shell when the local stream closes, so a later attach can reuse it.
 func (m *RuntimeManager) AttachStream(ctx context.Context, id string, local io.ReadWriteCloser, cols, rows uint32) error {
+	logger := logging.FromContext(ctx)
+	if logger != nil {
+		logger = logger.WithComponent("ssh-runtime")
+		logger.Event(ctx, "info", "session.attached", "SSH interactive attach is starting", "started", map[string]any{"session_id": id})
+	}
 	s, err := m.lookup(id)
 	if err != nil {
 		return err
@@ -383,6 +404,9 @@ func (m *RuntimeManager) AttachStream(ctx context.Context, id string, local io.R
 	}
 	if response.Error != nil {
 		return response.Error
+	}
+	if logger != nil {
+		logger.Event(ctx, "info", "session.attached", "SSH interactive session attached", "success", map[string]any{"session_id": id})
 	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close(); _ = local.Close() })
 	defer stop()
@@ -420,6 +444,12 @@ func (m *RuntimeManager) ExecArgs(ctx context.Context, id string, args []string)
 }
 
 func (m *RuntimeManager) execCommand(ctx context.Context, id, command string) (ExecResult, error) {
+	logger := logging.FromContext(ctx)
+	if logger != nil {
+		logger = logger.WithComponent("ssh-runtime")
+		logger.Event(ctx, "info", "exec.started", "SSH command started", "started", map[string]any{"session_id": id})
+	}
+	started := time.Now()
 	state, err := m.lookup(id)
 	if err != nil {
 		if found, ok := m.find(id); ok {
@@ -430,11 +460,20 @@ func (m *RuntimeManager) execCommand(ctx context.Context, id, command string) (E
 	}
 	raw, err := m.callWithToken(ctx, state, IPCRequest{Method: "exec", Command: command, Timeout: time.Until(deadlineOr(ctx, time.Now().Add(120*time.Second))).Nanoseconds()})
 	if err != nil {
+		if logger != nil {
+			logger.Event(ctx, "error", "exec.failed", "SSH command failed", "failed", map[string]any{"session_id": id, "duration_ms": time.Since(started).Milliseconds(), "error": logging.ErrorDetails(err)})
+		}
 		return ExecResult{}, err
 	}
 	var out ExecResult
 	if err = json.Unmarshal(raw, &out); err != nil {
+		if logger != nil {
+			logger.Event(ctx, "error", "exec.failed", "SSH command returned an invalid response", "failed", map[string]any{"session_id": id, "duration_ms": time.Since(started).Milliseconds(), "error": logging.ErrorDetails(err)})
+		}
 		return ExecResult{}, sshError(CodeWorkerUnavailable, "invalid exec response", 3, err)
+	}
+	if logger != nil {
+		logger.Event(ctx, "info", "exec.finished", "SSH command finished", "success", map[string]any{"session_id": id, "duration_ms": time.Since(started).Milliseconds(), "exit_code": out.ExitCode})
 	}
 	return out, nil
 }
@@ -464,6 +503,11 @@ func (m *RuntimeManager) Restart(ctx context.Context, id string, force bool) (St
 	return m.Start(ctx, s.Profile)
 }
 func (m *RuntimeManager) end(ctx context.Context, id, method string, force bool) error {
+	logger := logging.FromContext(ctx)
+	if logger != nil {
+		logger = logger.WithComponent("ssh-runtime")
+		logger.Event(ctx, "info", "session."+method, "SSH session shutdown is starting", "started", map[string]any{"session_id": id})
+	}
 	s, err := m.lookup(id)
 	if err != nil {
 		return err
@@ -491,16 +535,32 @@ func (m *RuntimeManager) end(ctx context.Context, id, method string, force bool)
 		return sshError(CodeWorkerUnavailable, "worker cleanup was not confirmed", 3, nil)
 	}
 	m.cleanup(s)
+	if logger != nil {
+		logger.Event(ctx, "info", "session."+method, "SSH session shutdown finished", "success", map[string]any{"session_id": id})
+	}
 	return nil
 }
 func (m *RuntimeManager) control(ctx context.Context, id, method, arg string) (State, error) {
+	logger := logging.FromContext(ctx)
+	if method == "ping" {
+		logger = nil
+	} else if logger != nil {
+		logger = logger.WithComponent("ssh-runtime")
+		logger.Event(ctx, "info", "session."+method, "SSH session operation started", "started", map[string]any{"session_id": id})
+	}
 	raw, err := m.call(ctx, id, IPCRequest{Method: method, Args: json.RawMessage(arg)})
 	if err != nil {
+		if logger != nil {
+			logger.Event(ctx, "error", "session."+method, "SSH session operation failed", "failed", map[string]any{"session_id": id, "error": logging.ErrorDetails(err)})
+		}
 		return State{}, err
 	}
 	var s State
 	if err = json.Unmarshal(raw, &s); err != nil {
 		return State{}, sshError(CodeWorkerUnavailable, "invalid worker response", 3, err)
+	}
+	if logger != nil {
+		logger.Event(ctx, "info", "session."+method, "SSH session operation finished", "success", map[string]any{"session_id": id})
 	}
 	return s, nil
 }
@@ -691,6 +751,11 @@ func (w *workerRuntime) now() time.Time {
 }
 
 func RunWorker(ctx context.Context, r io.Reader) error {
+	logger := logging.FromContext(ctx)
+	if logger != nil {
+		logger = logger.WithComponent("ssh-worker")
+		logger.Event(ctx, "info", "worker.started", "SSH worker started", "started", nil)
+	}
 	var boot workerBootstrap
 	if err := json.NewDecoder(io.LimitReader(r, MaxIPCFrame)).Decode(&boot); err != nil {
 		return sshError(CodeWorkerUnavailable, "invalid worker bootstrap", 3, err)
@@ -725,9 +790,15 @@ func RunWorker(ctx context.Context, r io.Reader) error {
 	if err := runtime.save(); err != nil {
 		return err
 	}
+	if logger != nil {
+		logger.Event(ctx, "info", "worker.ready", "SSH worker is ready", "success", map[string]any{"session_id": boot.ID, "profile": boot.Name})
+	}
 	done := make(chan struct{})
 	defer close(done)
 	defer func() {
+		if logger != nil {
+			logger.Event(ctx, "info", "worker.stopped", "SSH worker stopped", "success", map[string]any{"session_id": boot.ID, "profile": boot.Name})
+		}
 		for _, f := range runtime.Forwarders {
 			_ = f.Close()
 		}

@@ -10,6 +10,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"time"
+
+	"tavi/internal/logging"
 )
 
 type brokerRPCRequest struct {
@@ -65,6 +67,9 @@ func EnsureCredentialBroker(ctx context.Context, runtimeDir, binary string) erro
 		return err
 	}
 	cmd := exec.Command(binary, "__ssh_broker", "--runtime", runtimeDir)
+	if requestID := logging.RequestID(ctx); requestID != "" {
+		cmd.Env = append(os.Environ(), "TAVI_REQUEST_ID="+requestID)
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		_ = os.Remove(brokerTokenPath(runtimeDir))
@@ -94,6 +99,11 @@ func EnsureCredentialBroker(ctx context.Context, runtimeDir, binary string) erro
 }
 
 func RunCredentialBroker(ctx context.Context, runtimeDir string, keychain Keychain, input ...io.Reader) error {
+	logger := logging.FromContext(ctx)
+	if logger != nil {
+		logger = logger.WithComponent("credential-broker")
+		logger.Event(ctx, "info", "broker.started", "Credential broker started", "started", nil)
+	}
 	if err := os.MkdirAll(runtimeDir, 0700); err != nil {
 		return err
 	}
@@ -125,6 +135,9 @@ func RunCredentialBroker(ctx context.Context, runtimeDir string, keychain Keycha
 	_ = os.Chmod(brokerSocket(runtimeDir), 0600)
 	broker := NewCredentialBrokerWithRuntime(keychain, 0, "")
 	brokerToken := token
+	if logger != nil {
+		logger.Event(ctx, "info", "broker.ready", "Credential broker is ready", "success", nil)
+	}
 	go func() { <-ctx.Done(); _ = listener.Close() }()
 	for {
 		conn, err := listener.Accept()

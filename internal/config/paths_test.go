@@ -47,3 +47,25 @@ func TestXDGConfigSearch(t *testing.T) {
 	write(userPath)
 	check(userPath)
 }
+
+func TestUserStatePathUsesXDGStateHome(t *testing.T) {
+	home := t.TempDir()
+	state := filepath.Join(home, "state")
+	t.Setenv("XDG_STATE_HOME", state)
+	if got, want := UserStatePath(home, "logs"), filepath.Join(state, "tavi", "logs"); got != want {
+		t.Fatalf("UserStatePath with XDG_STATE_HOME = %q, want %q", got, want)
+	}
+}
+
+func TestUserStatePathFallsBackForMissingOrRelativeXDGStateHome(t *testing.T) {
+	home := t.TempDir()
+	want := filepath.Join(home, ".local", "state", "tavi", "logs")
+	for _, value := range []string{"", "relative"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", value)
+			if got := UserStatePath(home, "logs"); got != want {
+				t.Fatalf("UserStatePath(%q) = %q, want %q", value, got, want)
+			}
+		})
+	}
+}

@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"tavi/internal/logging"
 )
 
 type Provider struct {
@@ -117,7 +119,13 @@ func (p Provider) acquireLocked(startCtx context.Context, r Resolved) (Connectio
 	state := State{ID: randomID(), Key: key, Slot: r.Slot(), Name: r.Name, Project: r.Project, ConfigPath: r.ConfigPath, Cwd: r.Server.Cwd, Transport: transport, IdleTimeout: r.Idle, Endpoint: endpoint(p.Runtime, key), Token: randomID(), Started: time.Now()}
 	command := exec.Command(p.Binary, "__mcp_worker")
 	if len(r.Environment) > 0 {
-		command.Env = r.Environment
+		command.Env = append([]string(nil), r.Environment...)
+	}
+	if requestID := logging.RequestID(startCtx); requestID != "" {
+		if command.Env == nil {
+			command.Env = os.Environ()
+		}
+		command.Env = append(command.Env, "TAVI_REQUEST_ID="+requestID)
 	}
 	configureWorker(command)
 	stdin, e := command.StdinPipe()

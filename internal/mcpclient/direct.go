@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"tavi/internal/logging"
 )
 
 type Tool struct {
@@ -49,6 +50,12 @@ func (t headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.base.RoundTrip(copy)
 }
 func Connect(ctx context.Context, r Resolved) (Connection, error) {
+	logger := logging.FromContext(ctx)
+	if logger != nil {
+		logger = logger.WithComponent("mcp-client")
+		logger.Event(ctx, "info", "server.connecting", "MCP server connection is starting", "started", map[string]any{"server": r.Name})
+	}
+	started := time.Now()
 	client := mcp.NewClient(&mcp.Implementation{Name: "tavi", Version: ClientVersion}, &mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	var transport mcp.Transport
 	cleanup := func() {}
@@ -104,10 +111,16 @@ func Connect(ctx context.Context, r Resolved) (Connection, error) {
 	session, err := client.Connect(ctx, transport, nil)
 	if err != nil {
 		cleanup()
+		if logger != nil {
+			logger.Event(ctx, "error", "server.failed", "MCP server connection failed", "failed", map[string]any{"server": r.Name, "duration_ms": time.Since(started).Milliseconds()})
+		}
 		if ctx.Err() != nil {
 			return nil, ContextError(ctx, false)
 		}
 		return nil, failure("CONNECT_FAILED", "cannot establish MCP connection (check endpoint, credentials and server executable)", 3)
+	}
+	if logger != nil {
+		logger.Event(ctx, "info", "server.connected", "MCP server connected", "success", map[string]any{"server": r.Name, "duration_ms": time.Since(started).Milliseconds()})
 	}
 	return &direct{session: session, resolved: r, cleanup: cleanup}, nil
 }

@@ -2,9 +2,11 @@ package cmd
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -12,6 +14,7 @@ import (
 	mcpcli "tavi/cmd/mcp"
 	"tavi/internal/application"
 	"tavi/internal/i18n"
+	"tavi/internal/logging"
 	"tavi/internal/sshclient"
 )
 
@@ -43,6 +46,7 @@ func NewRootCmd() *cobra.Command {
 	}
 	broker.Flags().StringVar(&brokerRuntime, "runtime", "", "SSH runtime directory")
 	root.AddCommand(broker)
+	root.AddCommand(newLogsCommand())
 	mvn := newMavenCommand(&dryRun)
 	root.Flags().BoolVar(&dryRun, "dry-run", false, "Preview Maven execution; use before mvn")
 	checkRootFlags := func(c *cobra.Command, _ []string) error {
@@ -142,6 +146,53 @@ func Execute(ctx context.Context, args []string, in io.Reader, out, diagnostics 
 	root.SetErr(diagnostics)
 	root.SetArgs(args)
 	selected, _, _ := root.Find(args)
+	commandName := "tavi"
+	if selected != nil && selected.Name() != "" {
+		commandName = selected.Name()
+	}
+	requestID := logging.NewRequestID()
+	commandCtx := logging.WithRequestID(root.Context(), requestID)
+	var logger *logging.Logger
+	var closeLogger func()
+	if len(args) == 0 || args[0] != "logs" {
+		home, homeErr := os.UserHomeDir()
+		loaded := logging.LoadedConfig{Config: logging.DefaultConfig(), Source: logging.SourceDefault}
+		if homeErr == nil {
+			loaded, homeErr = logging.Load(home)
+		}
+		if homeErr != nil {
+			_, _ = fmt.Fprintf(diagnostics, "warning: logging configuration unavailable: %v\n", homeErr)
+			loaded.Config = logging.DefaultConfig()
+		}
+		if homeErr == nil || loaded.Config.Enabled {
+			if opened, err := logging.Open(home, loaded.Config, "cli", commandName, requestID); err == nil {
+				logger = opened
+				closeLogger = func() { _ = logger.Close() }
+			} else {
+				_, _ = fmt.Fprintf(diagnostics, "warning: logging is unavailable: %v\n", err)
+			}
+		}
+	}
+	commandCtx = logging.WithLogger(commandCtx, logger)
+	root.SetContext(commandCtx)
+	if logger != nil {
+		logger.Event(commandCtx, "info", "command.started", "Tavi command started", "started", map[string]any{"arguments_count": len(args)})
+	}
+	started := time.Now()
 	_, err := root.ExecuteC()
+	if logger != nil {
+		status := "success"
+		level := "info"
+		if err != nil {
+			status = "failed"
+			level = "error"
+		}
+		attrs := map[string]any{"duration_ms": time.Since(started).Milliseconds()}
+		if err != nil {
+			attrs["error"] = logging.ErrorDetails(err)
+		}
+		logger.Event(commandCtx, level, "command.finished", "Tavi command finished", status, attrs)
+		closeLogger()
+	}
 	return t.Error(mcpcli.FormatError(selected, err))
 }

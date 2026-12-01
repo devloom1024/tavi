@@ -56,8 +56,8 @@ func newSSHCommand() *cobra.Command {
 		}
 		return &sshclient.Config{Path: path, Groups: map[string]sshclient.Group{}, Connections: map[string]sshclient.Profile{}}, nil
 	}
-	manager := func(cfg *sshclient.Config) *sshclient.RuntimeManager {
-		ensureBroker(context.Background())
+	manager := func(ctx context.Context, cfg *sshclient.Config) *sshclient.RuntimeManager {
+		ensureBroker(ctx)
 		return sshclient.NewRuntimeManager(cfg, broker, os.Getenv("TAVI_SSH_RUNTIME_DIR"), "")
 	}
 	output := func(cmd *cobra.Command, value any) error {
@@ -77,7 +77,7 @@ func newSSHCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		sessions, stateErr := manager(cfg).List(cmd.Context())
+		sessions, stateErr := manager(cmd.Context(), cfg).List(cmd.Context())
 		if err := output(cmd, map[string]any{"profiles": cfg.Names(), "sessions": sessions, "error": stateErr}); err != nil {
 			return err
 		}
@@ -160,7 +160,7 @@ func newSSHCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		if s, _ := manager(cfg).List(cmd.Context()); len(s) > 0 {
+		if s, _ := manager(cmd.Context(), cfg).List(cmd.Context()); len(s) > 0 {
 			for _, x := range s {
 				if x.Profile == sshclient.NormalizeName(args[0]) && x.Status != sshclient.StatusStopped {
 					return &sshclient.Error{Code: sshclient.CodeSessionBusy, Message: "session is active", Exit: 3}
@@ -181,7 +181,7 @@ func newSSHCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			m := manager(cfg)
+			m := manager(cmd.Context(), cfg)
 			var state sshclient.State
 			switch n {
 			case "start":
@@ -221,7 +221,7 @@ func newSSHCommand() *cobra.Command {
 		if len(commandArgs) > 0 && commandArgs[0] == "--" {
 			commandArgs = commandArgs[1:]
 		}
-		result, err := manager(cfg).ExecArgs(cmd.Context(), args[0], commandArgs)
+		result, err := manager(cmd.Context(), cfg).ExecArgs(cmd.Context(), args[0], commandArgs)
 		if err != nil {
 			return err
 		}

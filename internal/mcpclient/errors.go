@@ -16,6 +16,7 @@ type Error struct {
 
 func (e *Error) Error() string                      { return fmt.Sprintf("%s: %s", e.Code, e.Message) }
 func (e *Error) ExitCode() int                      { return e.Exit }
+func (e *Error) LoggingCode() string                { return e.Code }
 func (e *Error) Localized(t i18n.Translator) string { return e.Code + ": " + t.Diagnostic(e.Message) }
 func failure(code, message string, exit int) *Error { return &Error{code, message, exit} }
 func ContextError(ctx context.Context, unknown bool) error {
