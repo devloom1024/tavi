@@ -1,7 +1,13 @@
 package sshclient
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -35,13 +41,18 @@ type CredentialBroker struct {
 	keychain Keychain
 	cache    map[string]Credential
 	TTL      time.Duration
+	runtime  string
 }
 
 func NewCredentialBroker(keychain Keychain, ttl time.Duration) *CredentialBroker {
+	return NewCredentialBrokerWithRuntime(keychain, ttl, os.Getenv("TAVI_SSH_RUNTIME_DIR"))
+}
+
+func NewCredentialBrokerWithRuntime(keychain Keychain, ttl time.Duration, runtimeDir string) *CredentialBroker {
 	if ttl == 0 {
 		ttl = DefaultCredential
 	}
-	return &CredentialBroker{keychain: keychain, cache: map[string]Credential{}, TTL: ttl, clock: time.Now}
+	return &CredentialBroker{keychain: keychain, cache: map[string]Credential{}, TTL: ttl, clock: time.Now, runtime: runtimeDir}
 }
 func (b *CredentialBroker) now() time.Time {
 	if b.clock != nil {
@@ -100,6 +111,34 @@ func (b *CredentialBroker) UseFor(profile string, ttl time.Duration) (Credential
 	return b.use(profile, ttl)
 }
 
+// Unlock warms the in-memory cache and records only an authorization marker
+// under the private runtime directory. The secret remains in the system
+// keychain, allowing a later CLI process to reuse the unlocked profile without
+// recovering plaintext from disk.
+func (b *CredentialBroker) Unlock(profile string) (Credential, error) {
+	c, err := b.Use(profile)
+	if err != nil {
+		return Credential{}, err
+	}
+	if b.runtime != "" {
+		if err := os.MkdirAll(b.runtime, 0700); err != nil {
+			return Credential{}, err
+		}
+		if err := os.Chmod(b.runtime, 0700); err != nil {
+			return Credential{}, err
+		}
+		if err := os.WriteFile(b.unlockPath(profile), []byte(profile+"\n"), 0600); err != nil {
+			return Credential{}, err
+		}
+	}
+	return c, nil
+}
+
+func (b *CredentialBroker) unlockPath(profile string) string {
+	sum := sha256.Sum256([]byte(profile))
+	return filepath.Join(b.runtime, ".auth-"+hex.EncodeToString(sum[:8])+".unlock")
+}
+
 func (b *CredentialBroker) use(profile string, ttl time.Duration) (Credential, error) {
 	c, err := b.Get(profile)
 	if err != nil {
@@ -115,11 +154,20 @@ func (b *CredentialBroker) Lock() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.cache = map[string]Credential{}
+	if b.runtime != "" {
+		matches, _ := filepath.Glob(filepath.Join(b.runtime, ".auth-*.unlock"))
+		for _, path := range matches {
+			_ = os.Remove(path)
+		}
+	}
 }
 func (b *CredentialBroker) Clear(profile string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.cache, profile)
+	if b.runtime != "" {
+		_ = os.Remove(b.unlockPath(profile))
+	}
 	if b.keychain != nil {
 		if err := b.keychain.Delete(profile); err != nil && !errors.Is(err, ErrCredentialMissing) {
 			return err
@@ -139,5 +187,24 @@ func (b *CredentialBroker) Status() []CredentialStatus {
 		}
 		out = append(out, CredentialStatus{Profile: name, Reference: c.Reference, ExpiresAt: c.ExpiresAt, Remaining: c.ExpiresAt.Sub(now)})
 	}
+	if b.runtime != "" {
+		matches, _ := filepath.Glob(filepath.Join(b.runtime, ".auth-*.unlock"))
+		known := make(map[string]bool, len(out))
+		for _, status := range out {
+			known[status.Profile] = true
+		}
+		for _, path := range matches {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				continue
+			}
+			profile := string(data)
+			profile = strings.TrimSuffix(profile, "\n")
+			if profile != "" && !known[profile] {
+				out = append(out, CredentialStatus{Profile: profile, Reference: profile})
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Profile < out[j].Profile })
 	return out
 }

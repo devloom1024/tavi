@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/spf13/cobra"
 	"tavi/internal/sshclient"
@@ -13,7 +14,11 @@ import (
 func newSSHCommand() *cobra.Command {
 	var configPath string
 	var jsonMode bool
-	broker := sshclient.NewCredentialBroker(sshclient.SystemKeychain{}, 0)
+	runtimeDir := os.Getenv("TAVI_SSH_RUNTIME_DIR")
+	if runtimeDir == "" {
+		runtimeDir = filepath.Join(os.TempDir(), "tavi-ssh")
+	}
+	broker := sshclient.NewCredentialBrokerWithRuntime(sshclient.SystemKeychain{}, 0, runtimeDir)
 	root := &cobra.Command{Use: "ssh", Short: "Manage SSH connection sessions"}
 	root.PersistentFlags().StringVar(&configPath, "config", "", "SSH TOML configuration")
 	root.PersistentFlags().BoolVar(&jsonMode, "json", false, "Output structured JSON")
@@ -211,7 +216,7 @@ func newSSHCommand() *cobra.Command {
 			return err
 		}
 		if result.ExitCode != 0 {
-			return &sshclient.Error{Code: sshclient.CodeExecUnknown, Message: fmt.Sprintf("remote command exited with status %d", result.ExitCode), Exit: result.ExitCode}
+			return &sshclient.Error{Code: sshclient.CodeRemoteExit, Message: fmt.Sprintf("remote command exited with status %d", result.ExitCode), Exit: result.ExitCode}
 		}
 		return nil
 	}}
@@ -226,7 +231,7 @@ func newSSHCommand() *cobra.Command {
 		if unlockProfile == "" {
 			return &sshclient.Error{Code: sshclient.CodeCredentialRequired, Message: "--profile is required", Exit: 2}
 		}
-		if _, err := broker.Use(unlockProfile); err != nil {
+		if _, err := broker.Unlock(unlockProfile); err != nil {
 			return err
 		}
 		return output(cmd, map[string]any{"unlocked": true, "profile": unlockProfile})

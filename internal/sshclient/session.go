@@ -244,7 +244,6 @@ func (m *Manager) Exec(ctx context.Context, id, command string) (ExecResult, err
 			s.scheduleExpiryLocked()
 		}
 		s.mu.Unlock()
-		_ = m.persist(s)
 	}()
 	result, err := conn.Exec(execCtx, command)
 	if err != nil {

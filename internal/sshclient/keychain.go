@@ -2,8 +2,10 @@ package sshclient
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"runtime"
+	"strings"
 )
 
 // SystemKeychain uses the platform credential store without putting secrets in
@@ -19,8 +21,16 @@ func (k SystemKeychain) Get(profile string) (string, error) {
 	if service == "" {
 		service = "tavi-ssh"
 	}
-	out, err := exec.CommandContext(context.Background(), "security", "find-generic-password", "-a", profile, "-s", service, "-w").Output()
+	cmd := exec.CommandContext(context.Background(), "security", "find-generic-password", "-a", profile, "-s", service, "-w")
+	out, err := cmd.Output()
 	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			message := strings.ToLower(string(exit.Stderr))
+			if strings.Contains(message, "could not be found") || strings.Contains(message, "item not found") || strings.Contains(message, "no matching") {
+				return "", ErrCredentialMissing
+			}
+		}
 		return "", ErrKeychainDenied
 	}
 	if len(out) == 0 {

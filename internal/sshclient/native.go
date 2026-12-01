@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -24,9 +25,10 @@ var errHostKeyRejected = errors.New("host key rejected")
 // host-key verification, authentication, channels and command execution. Tests
 // can inject Connector instead of opening a real network connection.
 type NativeConnector struct {
-	Dialer      net.Dialer
-	Timeout     time.Duration
-	AgentSocket string
+	Dialer          net.Dialer
+	Timeout         time.Duration
+	AgentSocket     string
+	TaviAgentSocket string
 }
 
 type Shell interface {
@@ -55,7 +57,7 @@ func (c NativeConnector) Connect(ctx context.Context, p Profile, credential Cred
 	if err != nil {
 		return nil, sshError(CodeHostKeyRejected, "cannot load known_hosts", 3, err)
 	}
-	auth, cleanup, err := nativeAuth(p, credential, c.AgentSocket)
+	auth, cleanup, err := nativeAuth(p, credential, c.AgentSocket, c.TaviAgentSocket)
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +88,7 @@ func (c NativeConnector) Connect(ctx context.Context, p Profile, credential Cred
 		}
 		return nil, sshError(CodeConnectFailed, "SSH handshake failed", 3, err)
 	}
-	return &nativeConnection{client: ssh.NewClient(cc, chans, reqs)}, nil
+	return &nativeConnection{client: ssh.NewClient(cc, chans, reqs), connector: c, profile: p, credential: credential}, nil
 }
 func (c NativeConnector) timeout() time.Duration {
 	if c.Timeout > 0 {
@@ -95,15 +97,25 @@ func (c NativeConnector) timeout() time.Duration {
 	return 30 * time.Second
 }
 
-func nativeAuth(p Profile, credential Credential, socket string) ([]ssh.AuthMethod, func(), error) {
+func nativeAuth(p Profile, credential Credential, socket, taviSocket string) ([]ssh.AuthMethod, func(), error) {
 	var methods []ssh.AuthMethod
 	var closers []func()
 	if p.Auth == "agent" || p.Auth == "" {
-		if socket == "" {
-			socket = os.Getenv("SSH_AUTH_SOCK")
+		sockets := []string{socket}
+		if sockets[0] == "" {
+			sockets[0] = os.Getenv("SSH_AUTH_SOCK")
 		}
-		if socket != "" {
-			conn, err := net.Dial("unix", socket)
+		if taviSocket == "" {
+			taviSocket = os.Getenv("TAVI_SSH_AGENT_SOCK")
+		}
+		if taviSocket != "" && taviSocket != sockets[0] {
+			sockets = append(sockets, taviSocket)
+		}
+		for _, agentSocket := range sockets {
+			if agentSocket == "" {
+				continue
+			}
+			conn, err := net.Dial("unix", agentSocket)
 			if err == nil {
 				client := agent.NewClient(conn)
 				methods = append(methods, ssh.PublicKeysCallback(client.Signers))
@@ -140,10 +152,38 @@ func nativeAuth(p Profile, credential Credential, socket string) ([]ssh.AuthMeth
 	}, nil
 }
 
-type nativeConnection struct{ client *ssh.Client }
+type nativeConnection struct {
+	mu         sync.Mutex
+	client     *ssh.Client
+	connector  NativeConnector
+	profile    Profile
+	credential Credential
+}
+
+func (c *nativeConnection) Reconnect(ctx context.Context) error {
+	next, err := c.connector.Connect(ctx, c.profile, c.credential)
+	if err != nil {
+		return err
+	}
+	connected, ok := next.(*nativeConnection)
+	if !ok {
+		return sshError(CodeConnectFailed, "SSH reconnect returned an invalid connection", 3, nil)
+	}
+	c.mu.Lock()
+	old := c.client
+	c.client = connected.client
+	c.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+	return nil
+}
 
 func (c *nativeConnection) Exec(ctx context.Context, command string) (ExecResult, error) {
-	session, err := c.client.NewSession()
+	c.mu.Lock()
+	client := c.client
+	c.mu.Unlock()
+	session, err := client.NewSession()
 	if err != nil {
 		return ExecResult{}, sshError(CodeConnectFailed, "cannot open SSH exec channel", 3, err)
 	}
@@ -172,10 +212,16 @@ func (c *nativeConnection) Exec(ctx context.Context, command string) (ExecResult
 	return result, nil
 }
 func (c *nativeConnection) Close() error {
-	if c == nil || c.client == nil {
+	if c == nil {
 		return nil
 	}
-	return c.client.Close()
+	c.mu.Lock()
+	client := c.client
+	c.mu.Unlock()
+	if client == nil {
+		return nil
+	}
+	return client.Close()
 }
 
 type nativeShell struct {
@@ -187,7 +233,10 @@ type nativeShell struct {
 
 func (c *nativeConnection) OpenShell(ctx context.Context, cols, rows uint32) (Shell, error) {
 	_ = ctx
-	session, err := c.client.NewSession()
+	c.mu.Lock()
+	client := c.client
+	c.mu.Unlock()
+	session, err := client.NewSession()
 	if err != nil {
 		return nil, sshError(CodeConnectFailed, "cannot open SSH shell", 3, err)
 	}
@@ -235,6 +284,8 @@ type nativeForward struct {
 	listener net.Listener
 	done     chan struct{}
 	failed   chan struct{}
+	once     sync.Once
+	failOnce sync.Once
 }
 
 func (c *nativeConnection) StartForward(ctx context.Context, f Forwarding) (io.Closer, error) {
@@ -256,11 +307,7 @@ func (c *nativeConnection) StartForward(ctx context.Context, f Forwarding) (io.C
 		for {
 			client, err := listener.Accept()
 			if err != nil {
-				select {
-				case <-forward.done:
-				default:
-					close(forward.failed)
-				}
+				forward.fail()
 				return
 			}
 			go func() {
@@ -272,8 +319,20 @@ func (c *nativeConnection) StartForward(ctx context.Context, f Forwarding) (io.C
 						return
 					}
 				}
-				remote, err := c.client.Dial("tcp", target)
+				var remote net.Conn
+				if f.Kind == "remote" {
+					// The SSH server accepted this connection on the remote
+					// listener. The destination is a service reachable from the
+					// local machine running Tavi.
+					remote, err = net.Dial("tcp", target)
+				} else {
+					c.mu.Lock()
+					client := c.client
+					c.mu.Unlock()
+					remote, err = client.Dial("tcp", target)
+				}
 				if err != nil {
+					forward.fail()
 					return
 				}
 				defer remote.Close()
@@ -347,12 +406,18 @@ func readSOCKS5Target(conn net.Conn) (string, error) {
 	return net.JoinHostPort(host, fmt.Sprint(binary.BigEndian.Uint16(port[:]))), nil
 }
 func (f *nativeForward) Close() error {
-	select {
-	case <-f.done:
-	default:
-		close(f.done)
-	}
+	f.once.Do(func() { close(f.done) })
 	return f.listener.Close()
 }
 
 func (f *nativeForward) Done() <-chan struct{} { return f.failed }
+
+func (f *nativeForward) fail() {
+	select {
+	case <-f.done:
+		return
+	default:
+	}
+	f.failOnce.Do(func() { close(f.failed) })
+	_ = f.listener.Close()
+}

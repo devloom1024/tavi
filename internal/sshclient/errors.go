@@ -20,6 +20,7 @@ const (
 	CodeSessionLost        Code = "SESSION_LOST"
 	CodeSessionBusy        Code = "SESSION_BUSY"
 	CodeExecUnknown        Code = "EXEC_OUTCOME_UNKNOWN"
+	CodeRemoteExit         Code = "REMOTE_EXIT"
 	CodeWorkerUnavailable  Code = "WORKER_UNAVAILABLE"
 	CodeConfigInvalid      Code = "CONFIG_INVALID"
 	CodeConfigConflict     Code = "CONFIG_CONFLICT"
