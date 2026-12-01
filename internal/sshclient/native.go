@@ -121,7 +121,7 @@ func nativeAuth(p Profile, credential Credential, socket, taviSocket string) ([]
 			if agentSocket == "" {
 				continue
 			}
-			conn, err := net.Dial("unix", agentSocket)
+			conn, err := dialAgentSocket(agentSocket)
 			if err == nil {
 				client := agent.NewClient(conn)
 				methods = append(methods, ssh.PublicKeysCallback(client.Signers))

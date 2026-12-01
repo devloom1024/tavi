@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -24,6 +25,7 @@ type RuntimeManager struct {
 	Binary       string
 	StartTimeout time.Duration
 	DrainTimeout time.Duration
+	IPCTimeout   time.Duration
 	Clock        func() time.Time
 }
 type workerDiskState struct {
@@ -53,7 +55,7 @@ func NewRuntimeManager(cfg *Config, broker *CredentialBroker, runtime, binary st
 	if binary == "" {
 		binary, _ = os.Executable()
 	}
-	return &RuntimeManager{Config: cfg, Broker: broker, Runtime: runtime, Binary: binary, StartTimeout: 30 * time.Second, DrainTimeout: 30 * time.Second, Clock: time.Now}
+	return &RuntimeManager{Config: cfg, Broker: broker, Runtime: runtime, Binary: binary, StartTimeout: 30 * time.Second, DrainTimeout: 30 * time.Second, IPCTimeout: 10 * time.Second, Clock: time.Now}
 }
 func (m *RuntimeManager) now() time.Time {
 	if m.Clock != nil {
@@ -62,6 +64,21 @@ func (m *RuntimeManager) now() time.Time {
 	return time.Now()
 }
 func (m *RuntimeManager) SetClock(clock func() time.Time) { m.Clock = clock }
+func (m *RuntimeManager) ipcTimeout() time.Duration {
+	if m.IPCTimeout > 0 {
+		return m.IPCTimeout
+	}
+	return 10 * time.Second
+}
+func (m *RuntimeManager) callContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		timeout = m.ipcTimeout()
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= timeout {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, timeout)
+}
 func (m *RuntimeManager) ensureRuntime() error {
 	if err := os.MkdirAll(m.Runtime, 0700); err != nil {
 		return err
@@ -190,30 +207,41 @@ func (m *RuntimeManager) Start(ctx context.Context, name string) (State, error) 
 		<-waitDone
 		return State{}, err
 	}
+	startCtx, cancelStart := m.callContext(ctx, m.StartTimeout)
+	defer cancelStart()
 	encErr := make(chan error, 1)
 	go func() {
 		encErr <- json.NewEncoder(stdin).Encode(workerBootstrap{Profile: p, Name: name, Credential: cred, ID: id, Token: token, Runtime: m.Runtime, Endpoint: endpoint})
 		_ = stdin.Close()
 	}()
-	if err := <-encErr; err != nil {
+	select {
+	case err := <-encErr:
+		if err != nil {
+			_ = cmd.Process.Kill()
+			<-waitDone
+			m.cleanup(state)
+			return State{}, err
+		}
+	case <-startCtx.Done():
+		_ = stdin.Close()
 		_ = cmd.Process.Kill()
 		<-waitDone
 		m.cleanup(state)
-		return State{}, err
+		return State{}, startCtx.Err()
 	}
 	deadline := m.now().Add(m.StartTimeout)
 	for m.now().Before(deadline) {
-		if live, e := m.ping(ctx, state); e == nil {
+		if live, e := m.ping(startCtx, state); e == nil {
 			return live, nil
 		}
 		timer := time.NewTimer(25 * time.Millisecond)
 		select {
-		case <-ctx.Done():
+		case <-startCtx.Done():
 			timer.Stop()
 			_ = cmd.Process.Kill()
 			<-waitDone
 			m.cleanup(state)
-			return State{}, ctx.Err()
+			return State{}, startCtx.Err()
 		case <-timer.C:
 		}
 	}
@@ -333,7 +361,9 @@ func (m *RuntimeManager) AttachStream(ctx context.Context, id string, local io.R
 	if err != nil {
 		return sshError(CodeWorkerUnavailable, "worker token is unavailable", 3, err)
 	}
-	conn, err := dialEndpoint(ctx, s.Endpoint)
+	callCtx, cancelCall := m.callContext(ctx, m.ipcTimeout())
+	defer cancelCall()
+	conn, err := dialEndpoint(callCtx, s.Endpoint)
 	if err != nil {
 		return sshError(CodeWorkerUnavailable, "cannot connect to SSH worker", 3, err)
 	}
@@ -381,6 +411,9 @@ func (m *RuntimeManager) ExecArgs(ctx context.Context, id string, args []string)
 	}
 	quoted := make([]string, len(args))
 	for i, arg := range args {
+		if strings.ContainsAny(arg, "\x00\r\n") {
+			return ExecResult{}, sshError(CodeConfigInvalid, "command arguments cannot contain NUL, CR, or LF", 2, nil)
+		}
 		quoted[i] = "'" + strings.ReplaceAll(arg, "'", "'\\''") + "'"
 	}
 	return m.execCommand(ctx, id, strings.Join(quoted, " "))
@@ -435,7 +468,9 @@ func (m *RuntimeManager) end(ctx context.Context, id, method string, force bool)
 	if err != nil {
 		return err
 	}
-	_, err = m.call(ctx, id, IPCRequest{Method: method})
+	endCtx, cancelEnd := m.callContext(ctx, m.DrainTimeout)
+	defer cancelEnd()
+	_, err = m.callWithTimeout(endCtx, id, IPCRequest{Method: method}, m.DrainTimeout)
 	if err != nil && force {
 		_ = killRuntime(s.PID)
 	}
@@ -521,7 +556,19 @@ func (m *RuntimeManager) call(ctx context.Context, id string, req IPCRequest) (j
 	}
 	return m.callWithToken(ctx, s, req)
 }
+func (m *RuntimeManager) callWithTimeout(ctx context.Context, id string, req IPCRequest, timeout time.Duration) (json.RawMessage, error) {
+	s, err := m.lookup(id)
+	if err != nil {
+		return nil, err
+	}
+	return m.callWithTokenTimeout(ctx, s, req, timeout)
+}
 func (m *RuntimeManager) callWithToken(ctx context.Context, s workerDiskState, req IPCRequest) (json.RawMessage, error) {
+	return m.callWithTokenTimeout(ctx, s, req, m.ipcTimeout())
+}
+func (m *RuntimeManager) callWithTokenTimeout(ctx context.Context, s workerDiskState, req IPCRequest, timeout time.Duration) (json.RawMessage, error) {
+	callCtx, cancel := m.callContext(ctx, timeout)
+	defer cancel()
 	token, err := os.ReadFile(m.tokenPath(s.ID))
 	if err != nil {
 		return nil, sshError(CodeWorkerUnavailable, "worker token is unavailable", 3, err)
@@ -534,9 +581,9 @@ func (m *RuntimeManager) callWithToken(ctx context.Context, s workerDiskState, r
 		return nil, sshError(CodeWorkerUnavailable, "cannot connect to SSH worker", 3, err)
 	}
 	defer conn.Close()
-	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	stopClose := context.AfterFunc(callCtx, func() { _ = conn.Close() })
 	defer stopClose()
-	if deadline, ok := ctx.Deadline(); ok {
+	if deadline, ok := callCtx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
 	if err = WriteFrame(conn, req); err != nil {
@@ -632,6 +679,8 @@ type workerRuntime struct {
 	OutputLimit int
 	Forwarders  []io.Closer
 	Clock       func() time.Time
+	persistMu   sync.Mutex
+	stopping    atomic.Bool
 }
 
 func (w *workerRuntime) now() time.Time {
@@ -700,6 +749,11 @@ func RunWorker(ctx context.Context, r io.Reader) error {
 func profileName(p Profile) string            { return p.User + "@" + p.Host }
 func (b workerBootstrap) ProfileName() string { return profileName(b.Profile) }
 func (w *workerRuntime) save() error {
+	w.persistMu.Lock()
+	defer w.persistMu.Unlock()
+	if w.stopping.Load() {
+		return nil
+	}
 	data, _ := json.Marshal(w.State)
 	tmp, err := os.CreateTemp(w.Runtime, ".ssh-state-")
 	if err != nil {
@@ -863,6 +917,7 @@ func (w *workerRuntime) handle(ctx context.Context, c net.Conn) {
 		}
 	case "stop":
 		w.Draining = true
+		w.stopping.Store(true)
 		w.State.Status = StatusDraining
 		_ = w.save()
 		w.Mu.Unlock()
@@ -892,6 +947,7 @@ func (w *workerRuntime) handle(ctx context.Context, c net.Conn) {
 		}()
 	case "kill":
 		w.Draining = true
+		w.stopping.Store(true)
 		w.State.Status = StatusDraining
 		_ = w.save()
 		res.Data = []byte(`{}`)

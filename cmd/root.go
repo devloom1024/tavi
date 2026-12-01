@@ -38,7 +38,7 @@ func NewRootCmd() *cobra.Command {
 					brokerRuntime = filepath.Join(os.TempDir(), "tavi-ssh")
 				}
 			}
-			return sshclient.RunCredentialBroker(c.Context(), brokerRuntime, sshclient.SystemKeychain{})
+			return sshclient.RunCredentialBroker(c.Context(), brokerRuntime, sshclient.SystemKeychain{}, c.InOrStdin())
 		},
 	}
 	broker.Flags().StringVar(&brokerRuntime, "runtime", "", "SSH runtime directory")

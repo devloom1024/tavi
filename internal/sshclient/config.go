@@ -93,6 +93,12 @@ func (p Profile) validate(name string) error {
 	if p.Auth != "" && p.Auth != "password" && p.Auth != "key" && p.Auth != "agent" {
 		return sshError(CodeConfigInvalid, "unsupported auth method", 2, nil)
 	}
+	if strings.TrimSpace(p.ProxyJump) != "" {
+		return sshError(CodeConfigInvalid, "proxy_jump is not supported yet", 2, nil)
+	}
+	if strings.TrimSpace(p.Startup) != "" {
+		return sshError(CodeConfigInvalid, "startup is not supported yet", 2, nil)
+	}
 	for _, f := range p.Forwardings {
 		if f.Kind != "local" && f.Kind != "remote" && f.Kind != "dynamic" {
 			return sshError(CodeConfigInvalid, "unsupported forwarding kind", 2, nil)

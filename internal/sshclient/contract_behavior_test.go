@@ -1370,3 +1370,56 @@ func shortRuntimeDir(t *testing.T) string {
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	return dir
 }
+
+func TestCredentialBrokerRejectsUnauthenticatedRPC(t *testing.T) {
+	server, client := net.Pipe()
+	defer client.Close()
+	broker := NewCredentialBroker(&fakeKeychain{values: map[string]string{"production/api": "secret"}, errors: map[string]error{}}, time.Minute)
+	go serveBrokerRPC(server, broker, "expected-token")
+	if err := json.NewEncoder(client).Encode(brokerRPCRequest{Method: "get", Profile: "production/api"}); err != nil {
+		t.Fatal(err)
+	}
+	var response brokerRPCResponse
+	if err := json.NewDecoder(client).Decode(&response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Error == nil || response.Error.Code != CodeCredentialDenied {
+		t.Fatalf("unauthenticated broker request was accepted: %#v", response)
+	}
+	if response.Credential.Secret != "" {
+		t.Fatal("unauthenticated broker request returned a credential")
+	}
+}
+
+func TestRuntimeCallUsesDefaultIPCDeadline(t *testing.T) {
+	dir := shortRuntimeDir(t)
+	endpoint := filepath.Join(dir, "worker.sock")
+	listener, err := listenEndpoint(endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	m := &RuntimeManager{Config: testConfig(), Runtime: dir, IPCTimeout: 20 * time.Millisecond}
+	state := workerDiskState{State: State{ID: "session", Profile: "production/api", Status: StatusReady}, Endpoint: endpoint}
+	if err := m.writeState(state, "token"); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var req IPCRequest
+		_ = ReadFrame(conn, &req)
+		time.Sleep(time.Second)
+	}()
+	started := time.Now()
+	_, err = m.callWithToken(context.Background(), state, IPCRequest{Method: "ping"})
+	if err == nil {
+		t.Fatal("unresponsive worker call succeeded")
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("default IPC deadline was not enforced: %v", elapsed)
+	}
+}

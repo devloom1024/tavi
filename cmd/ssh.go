@@ -78,7 +78,10 @@ func newSSHCommand() *cobra.Command {
 			return err
 		}
 		sessions, stateErr := manager(cfg).List(cmd.Context())
-		return output(cmd, map[string]any{"profiles": cfg.Names(), "sessions": sessions, "error": stateErr})
+		if err := output(cmd, map[string]any{"profiles": cfg.Names(), "sessions": sessions, "error": stateErr}); err != nil {
+			return err
+		}
+		return stateErr
 	}}
 	root.AddCommand(list)
 	groups := &cobra.Command{Use: "group"}
