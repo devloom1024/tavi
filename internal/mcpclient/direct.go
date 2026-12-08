@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"sort"
 	"sync"
 	"time"
@@ -27,6 +28,9 @@ type ToolList struct {
 }
 type Connection interface {
 	List(context.Context) (ToolList, error)
+	ListSkillPage(context.Context, string) (SkillSummaryPage, error)
+	GetSkillEntry(context.Context, string) (SkillEntry, error)
+	ReadSkillResource(context.Context, string) (SkillFile, error)
 	Call(context.Context, string, json.RawMessage) (json.RawMessage, error)
 	Close() error
 }
@@ -35,9 +39,11 @@ type direct struct {
 	resolved Resolved
 	cleanup  func()
 	once     sync.Once
+	catalog  string
 }
 type headerTransport struct {
 	base    http.RoundTripper
+	stream  http.RoundTripper
 	headers map[string]string
 }
 
@@ -46,6 +52,9 @@ func (t headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	copy.Header = req.Header.Clone()
 	for k, v := range t.headers {
 		copy.Header.Set(k, v)
+	}
+	if copy.Method == http.MethodGet && t.stream != nil {
+		return t.stream.RoundTrip(copy)
 	}
 	return t.base.RoundTrip(copy)
 }
@@ -56,13 +65,30 @@ func Connect(ctx context.Context, r Resolved) (Connection, error) {
 		logger.Event(ctx, "info", "server.connecting", "MCP server connection is starting", "started", map[string]any{"server": r.Name})
 	}
 	started := time.Now()
-	client := mcp.NewClient(&mcp.Implementation{Name: "tavi", Version: ClientVersion}, &mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	binary, _ := os.Executable()
+	d := &direct{resolved: r, catalog: catalogPath(r, binary)}
+	client := mcp.NewClient(&mcp.Implementation{Name: "tavi", Version: ClientVersion}, &mcp.ClientOptions{
+		Capabilities: &mcp.ClientCapabilities{}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ToolListChangedHandler: func(ctx context.Context, _ *mcp.ToolListChangedRequest) {
+			invalidateToolCatalog(context.WithoutCancel(ctx), d.catalog)
+		},
+	})
+	if err := registerSkillClient(client); err != nil {
+		return nil, err
+	}
 	var transport mcp.Transport
 	cleanup := func() {}
 	if r.Server.URL != "" {
 		base := http.DefaultTransport.(*http.Transport).Clone()
-		cleanup = base.CloseIdleConnections
-		transport = &mcp.StreamableClientTransport{Endpoint: r.Server.URL, HTTPClient: &http.Client{Transport: headerTransport{base, r.Server.Headers}, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirects are not followed") }}, MaxRetries: -1, DisableStandaloneSSE: true, MaxEventSize: MaxMessage}
+		stream := base.Clone()
+		// The SDK detaches its optional legacy GET stream from setup.
+		// Bound its headers without timing out the stream itself or tool POSTs.
+		stream.ResponseHeaderTimeout = 30 * time.Second
+		if deadline, ok := ctx.Deadline(); ok {
+			stream.ResponseHeaderTimeout = max(time.Millisecond, time.Until(deadline))
+		}
+		cleanup = func() { base.CloseIdleConnections(); stream.CloseIdleConnections() }
+		transport = &mcp.StreamableClientTransport{Endpoint: r.Server.URL, HTTPClient: &http.Client{Transport: headerTransport{base: base, stream: stream, headers: r.Server.Headers}, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirects are not followed") }}, MaxRetries: -1, MaxEventSize: maxSkillTransportMessage}
 	} else {
 		command, err := commandFor(r)
 		if err != nil {
@@ -106,7 +132,7 @@ func Connect(ctx context.Context, r Resolved) (Connection, error) {
 				stdout.Close()
 			})
 		}
-		transport = &mcp.IOTransport{Reader: stdout, Writer: stdin, MaxLineLength: MaxMessage}
+		transport = &mcp.IOTransport{Reader: stdout, Writer: stdin, MaxLineLength: maxSkillTransportMessage}
 	}
 	session, err := client.Connect(ctx, transport, nil)
 	if err != nil {
@@ -122,13 +148,17 @@ func Connect(ctx context.Context, r Resolved) (Connection, error) {
 	if logger != nil {
 		logger.Event(ctx, "info", "server.connected", "MCP server connected", "success", map[string]any{"server": r.Name, "duration_ms": time.Since(started).Milliseconds()})
 	}
-	return &direct{session: session, resolved: r, cleanup: cleanup}, nil
+	d.session, d.cleanup = session, cleanup
+	return d, nil
 }
 func (d *direct) Close() error { d.once.Do(func() { d.session.Close(); d.cleanup() }); return nil }
+
 func (d *direct) List(ctx context.Context) (ToolList, error) {
+	generation := catalogGeneration(d.catalog)
 	out := ToolList{Tools: []Tool{}, Instructions: d.session.InitializeResult().Instructions}
 	seen := map[string]bool{}
 	cursor := ""
+	var expires time.Time
 	for {
 		page, err := d.session.ListTools(ctx, &mcp.ListToolsParams{Cursor: cursor})
 		if err != nil {
@@ -136,6 +166,14 @@ func (d *direct) List(ctx context.Context) (ToolList, error) {
 				return out, ContextError(ctx, false)
 			}
 			return out, failure("LIST_FAILED", "MCP tools/list failed", 3)
+		}
+		ttl := legacyCatalogTTL
+		if d.session.InitializeResult().ProtocolVersion >= "2026-07-28" || page.CacheScope != "" || page.TTLMs != 0 {
+			ttl = time.Duration(max(0, min(page.TTLMs, 300_000))) * time.Millisecond
+		}
+		deadline := time.Now().Add(ttl)
+		if expires.IsZero() || deadline.Before(expires) {
+			expires = deadline
 		}
 		for _, tool := range page.Tools {
 			if !d.resolved.Allows(tool.Name) {
@@ -155,24 +193,22 @@ func (d *direct) List(ctx context.Context) (ToolList, error) {
 		cursor = page.NextCursor
 	}
 	sort.Slice(out.Tools, func(i, j int) bool { return out.Tools[i].Name < out.Tools[j].Name })
+	saveToolCatalog(ctx, d.catalog, generation, out, expires)
 	return out, nil
 }
 func (d *direct) Call(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
 	if !d.resolved.Allows(name) {
 		return nil, failure("TOOL_DISABLED", "tool is disabled by configuration", 2)
 	}
-	tools, err := d.List(ctx)
-	if err != nil {
-		return nil, err
-	}
-	found := false
-	for _, t := range tools.Tools {
-		if t.Name == name {
-			found = true
-			break
+	tools, _ := readToolCatalog(d.catalog)
+	if _, found := tools.Find(name); !found {
+		var err error
+		tools, err = d.List(ctx)
+		if err != nil {
+			return nil, err
 		}
 	}
-	if !found {
+	if _, found := tools.Find(name); !found {
 		return nil, failure("TOOL_NOT_FOUND", "tool not found; inspect server tools with tavi mcp info", 2)
 	}
 	result, err := d.session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})

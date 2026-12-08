@@ -11,6 +11,7 @@
 
 - [运行 Maven 并选择项目工具链](maven.md)
 - [配置 MCP Server 并调用工具](mcp.md)
+- [安装、分配并发布 MCP 技能](mcp-skills.md)
 - [用 VS Code 或 IntelliJ IDEA 打开目录](editors.md)
 
 ## 配置与排查

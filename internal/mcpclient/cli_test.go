@@ -24,14 +24,7 @@ func TestMCPIntegrationCLI(t *testing.T) {
 	os.Mkdir(filepath.Join(project, ".git"), 0700)
 	fixtureConfig(t, p, project, "60s")
 	cleanupWorkers(t, p, project)
-	binary := filepath.Join(t.TempDir(), "tavi")
-	if runtime.GOOS == "windows" {
-		binary += ".exe"
-	}
-	build := exec.Command("go", "build", "-o", binary, "../..")
-	if out, e := build.CombinedOutput(); e != nil {
-		t.Fatalf("build: %s %v", out, e)
-	}
+	binary := buildMCPTestCLI(t)
 	run := func(dir, input string, args ...string) (string, string, int) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -227,4 +220,17 @@ func TestMCPIntegrationCLI(t *testing.T) {
 	if e := json.Unmarshal([]byte(out), &stopped); e != nil || code != 3 || len(stopped) != 1 || stopped[0].Result != "failed" {
 		t.Fatal(out, err, code, e)
 	}
+}
+
+func buildMCPTestCLI(t *testing.T) string {
+	t.Helper()
+	binary := filepath.Join(t.TempDir(), "tavi")
+	if runtime.GOOS == "windows" {
+		binary += ".exe"
+	}
+	build := exec.Command("go", "build", "-o", binary, "../..")
+	if out, e := build.CombinedOutput(); e != nil {
+		t.Fatalf("build: %s %v", out, e)
+	}
+	return binary
 }

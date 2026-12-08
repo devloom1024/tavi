@@ -2,6 +2,7 @@ package mcpclient
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -23,6 +24,7 @@ const MaxMessage = 16 * 1024 * 1024
 const ClientVersion = "mcp-client-2"
 
 type ServerConfig struct {
+	Skills        []string          `json:"skills,omitempty"`
 	Command       string            `json:"command,omitempty"`
 	Args          []string          `json:"args,omitempty"`
 	Cwd           string            `json:"cwd,omitempty"`
@@ -42,12 +44,14 @@ type Config struct {
 	projectConfigDir string
 }
 type Resolved struct {
-	Name        string        `json:"name"`
-	ConfigPath  string        `json:"configPath"`
-	Project     string        `json:"project"`
-	Server      ServerConfig  `json:"server"`
-	Environment []string      `json:"environment,omitempty"`
-	Idle        time.Duration `json:"idle"`
+	Name          string        `json:"name"`
+	ConfigPath    string        `json:"configPath"`
+	Project       string        `json:"project"`
+	Server        ServerConfig  `json:"server"`
+	Environment   []string      `json:"environment,omitempty"`
+	Idle          time.Duration `json:"idle"`
+	CatalogDir    string        `json:"catalogDir,omitempty"`
+	SkillRevision string        `json:"skillRevision,omitempty"`
 }
 
 var variable = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
@@ -199,6 +203,33 @@ func (c *Config) Resolve(name string) (Resolved, error) {
 			}
 		}
 	}
+	var skillRevision string
+	if server.Skills != nil {
+		if len(server.Args) > 0 || len(server.Env) > 0 || len(server.Headers) > 0 {
+			return Resolved{}, failure("CONFIG_INVALID", "skill publisher cannot specify args, env or headers", 2)
+		}
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return Resolved{}, err
+		}
+		library, err := OpenSkillLibrary(c.Path, false, c.Dir, home)
+		if err != nil {
+			return Resolved{}, err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		names, sources, err := library.publisherSources(ctx, name)
+		cancel()
+		if err != nil {
+			return Resolved{}, err
+		}
+		server.Skills = names
+		skillRevision = digest(sources)
+		server.Command, err = os.Executable()
+		if err != nil {
+			return Resolved{}, err
+		}
+		server.Args = []string{"mcp", "--config", c.Path, "serve", "--stdio", "--server", name}
+	}
 	if (server.Command == "") == (server.URL == "") {
 		return Resolved{}, failure("CONFIG_INVALID", "server must specify exactly one of command or url: "+name, 2)
 	}
@@ -257,7 +288,7 @@ func (c *Config) Resolve(name string) (Resolved, error) {
 		environment = append(environment, k+"="+v)
 	}
 	sort.Strings(environment)
-	return Resolved{Name: name, ConfigPath: c.Path, Project: c.Project, Server: server, Environment: environment, Idle: idle}, nil
+	return Resolved{Name: name, ConfigPath: c.Path, Project: c.Project, Server: server, Environment: environment, Idle: idle, CatalogDir: hostCatalogDir(), SkillRevision: skillRevision}, nil
 }
 func validatePatterns(lists ...[]string) error {
 	for _, list := range lists {

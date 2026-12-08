@@ -212,6 +212,27 @@ func (r *remote) Call(ctx context.Context, name string, args json.RawMessage) (j
 }
 func (r *remote) Close() error { return nil }
 
+func (r *remote) ListSkillPage(ctx context.Context, cursor string) (SkillSummaryPage, error) {
+	return skillWorkerResult[SkillSummaryPage](ctx, r.state, "skill-list", cursor)
+}
+
+func (r *remote) GetSkillEntry(ctx context.Context, uri string) (SkillEntry, error) {
+	return skillWorkerResult[SkillEntry](ctx, r.state, "skill-get", uri)
+}
+
+func (r *remote) ReadSkillResource(ctx context.Context, uri string) (SkillFile, error) {
+	return skillWorkerResult[SkillFile](ctx, r.state, "skill-resource", uri)
+}
+
+func skillWorkerResult[T any](ctx context.Context, state State, method, uri string) (T, error) {
+	raw, err := rpc(ctx, state, method, uri, nil)
+	var value T
+	if err == nil && json.Unmarshal(raw, &value) != nil {
+		err = failure("IPC_PROTOCOL_ERROR", "invalid worker skill response", 3)
+	}
+	return value, err
+}
+
 // Before readiness no application request has been sent. Give the worker a chance
 // to cancel its connection and clean up its owned server before force termination.
 func abortStartup(command *exec.Cmd, exited <-chan error) {

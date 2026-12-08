@@ -62,7 +62,23 @@ func appendRecord(path string) {
 }
 func fixture() *mcp.Server {
 	instance := randomID()
-	server := mcp.NewServer(&mcp.Implementation{Name: "tavi-fixture", Version: "1"}, &mcp.ServerOptions{PageSize: 2, Instructions: "Fixture only"})
+	options := &mcp.ServerOptions{PageSize: 2, Instructions: "Fixture only"}
+	if os.Getenv("MCP_FIXTURE_TOOL_CATALOG") != "" {
+		options.SetCacheable = func(_ context.Context, _ mcp.Request, cache *mcp.Cacheable) {
+			*cache = mcp.Cacheable{TTLMs: 30000, CacheScope: "private"}
+		}
+	}
+	server := mcp.NewServer(&mcp.Implementation{Name: "tavi-fixture", Version: "1"}, options)
+	if lists := os.Getenv("MCP_FIXTURE_LISTS"); lists != "" {
+		server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+			return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
+				if method == "tools/list" {
+					appendRecord(lists)
+				}
+				return next(ctx, method, request)
+			}
+		})
+	}
 	for _, name := range []string{"instance", "echo", "sleep", "fail", "disconnect", "spawn_child", "large"} {
 		name := name
 		server.AddTool(&mcp.Tool{Name: name, Description: "fixture " + name, InputSchema: json.RawMessage(`{"type":"object"}`)}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {

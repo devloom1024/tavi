@@ -58,7 +58,7 @@ tavi mcp call local tool_name --args-file request.json
 
 项目配置从当前目录向上查找，在最近的 Git 根目录停止并包含根目录本身。没有 Git 时，到最近的 `.tavi/configs/` 所在目录为止。每次调用只使用选中的一份配置。显式路径不存在或选中的配置无法读取或解析时会报告文件路径。
 
-每个 Server 必须且只能指定 `command` 或 `url`。只在访问某 Server 时展开和验证它的环境变量引用，另一个 Server 缺少变量不会阻止指定调用；全量发现则逐个记录失败。
+普通 MCP Server 必须且只能指定 `command` 或 `url`。Tavi 自带的技能发布端通过 `skills` 字段指定所分配的技能，见[技能发布指南](mcp-skills.md)。只在访问某 Server 时展开和验证它的环境变量引用，另一个 Server 缺少变量不会阻止指定调用；全量发现则逐个记录失败。
 
 `tavi config mcp` 显示选中的配置文件和各 Server 声明的传输方式。`tavi config mcp <server> --config <path>` 可指定配置文件并验证一个 Server；省略 `--config` 时沿用上面的自动查找顺序。查询在本地完成，显示空闲超时及可展示的工作目录。环境变量值、HTTP 请求头、URL 和启动参数省略。
 
@@ -122,6 +122,18 @@ Windows 支持常见 `.cmd` / `.bat` 启动器，但参数或脚本路径包含�
 | `status/stop --all-projects` | 关闭 | 显式扩大到当前 runtime 目录内的所有项目 |
 | `restart --drain-timeout` | `30s` | 等待在途请求完成的最长时间，必须大于 0 |
 | `restart --cancel-active` | 关闭 | 取消在途请求后重建连接 |
+
+### 渐进式工具发现
+
+先搜索摘要，再读取单个工具的完整定义。
+
+~~~bash
+tavi mcp grep "*search*" --cached
+tavi mcp grep "*search*" --server local
+tavi mcp info local search
+~~~
+
+`--cached` 只读取本地目录，报告目录缺失、过期或不可用的 Server。`--server` 将实时查询限定到指定 Server，两项可组合。实时搜索及列表刷新目录，完整 Schema 由 `info <server> <tool>` 返回。
 
 ## 参数、输出与退出码
 
