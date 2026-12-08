@@ -54,7 +54,7 @@ func InspectConfig(explicit, dir, home, name string, detail bool) (configview.Re
 }
 
 func transport(server ServerConfig) string {
-	if server.URL == "" && (server.Command != "" || server.Skills != nil) {
+	if server.URL == "" && (server.Command != "" || server.Profile != "") {
 		return "stdio"
 	}
 	if server.URL != "" && server.Command == "" {

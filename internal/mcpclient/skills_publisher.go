@@ -6,9 +6,7 @@ import (
 	"io"
 	"mime"
 	"net/url"
-	"os"
 	"path"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,68 +16,24 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func (l *SkillLibrary) Serve(ctx context.Context, server string, in io.Reader, out io.Writer) error {
-	names, sources, err := l.publisherSources(ctx, server)
-	if err != nil {
-		return err
-	}
+func (l *SkillLibrary) snapshots(names []string, sources map[string]skillSource) ([]skillSnapshot, error) {
 	snapshots := make([]skillSnapshot, 0, len(names))
 	for _, name := range names {
 		source := sources[name]
 		snapshot, err := l.snapshot(name, source)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		snapshots = append(snapshots, snapshot)
 	}
-	return serveSkillSnapshots(ctx, snapshots, in, out)
-}
-
-func ServeSkillDirectory(ctx context.Context, dir string, in io.Reader, out io.Writer) error {
-	dir, err := filepath.Abs(dir)
-	if err != nil {
-		return err
-	}
-	if main, err := os.Lstat(filepath.Join(dir, skillMain)); err == nil && main.Mode().IsRegular() {
-		snapshot, err := readSkillDirectory(dir, filepath.Base(filepath.Clean(dir)))
-		if err != nil {
-			return failure("SKILL_INVALID", err.Error(), 2)
-		}
-		return serveSkillSnapshots(ctx, []skillSnapshot{snapshot}, in, out)
-	}
-	children, err := os.ReadDir(dir)
-	if err != nil {
-		return err
-	}
-	var snapshots []skillSnapshot
-	for _, child := range children {
-		if !child.IsDir() || child.Name() == ".git" {
-			continue
-		}
-		childDir := filepath.Join(dir, child.Name())
-		if _, err := os.Lstat(filepath.Join(childDir, skillMain)); os.IsNotExist(err) {
-			continue
-		} else if err != nil {
-			return err
-		}
-		snapshot, err := readSkillDirectory(childDir, child.Name())
-		if err != nil {
-			return failure("SKILL_INVALID", err.Error(), 2)
-		}
-		snapshots = append(snapshots, snapshot)
-	}
-	return serveSkillSnapshots(ctx, snapshots, in, out)
+	return snapshots, nil
 }
 
 type publisherWriter struct{ io.Writer }
 
 func (publisherWriter) Close() error { return nil }
 
-func serveSkillSnapshots(ctx context.Context, snapshots []skillSnapshot, in io.Reader, out io.Writer) error {
-	server, err := skillPublisher(snapshots)
-	if err != nil {
-		return err
-	}
+func serveStdio(ctx context.Context, server *mcp.Server, in io.Reader, out io.Writer) error {
 	reader, ok := in.(io.ReadCloser)
 	if !ok {
 		reader = io.NopCloser(in)
@@ -87,13 +41,18 @@ func serveSkillSnapshots(ctx context.Context, snapshots []skillSnapshot, in io.R
 	return server.Run(ctx, &mcp.IOTransport{Reader: reader, Writer: publisherWriter{out}, MaxLineLength: MaxMessage})
 }
 
-func skillPublisher(snapshots []skillSnapshot) (*mcp.Server, error) {
-	server := mcp.NewServer(&mcp.Implementation{Name: "tavi-skills", Version: ClientVersion}, &mcp.ServerOptions{
-		Capabilities: &mcp.ServerCapabilities{
+func newPublisher(name string, snapshots []skillSnapshot) (*mcp.Server, error) {
+	options := &mcp.ServerOptions{}
+	if snapshots != nil {
+		options.Capabilities = &mcp.ServerCapabilities{
 			Resources:  &mcp.ResourceCapabilities{},
 			Extensions: map[string]any{skillsExtension: map[string]any{}},
-		},
-	})
+		}
+	}
+	server := mcp.NewServer(&mcp.Implementation{Name: name, Version: ClientVersion}, options)
+	if snapshots == nil {
+		return server, nil
+	}
 	entries := make([]SkillEntry, 0, len(snapshots))
 	byURI := map[string]SkillEntry{}
 	reply := skillReply{ResultType: "complete", Cacheable: mcp.Cacheable{CacheScope: "private"}}
@@ -158,8 +117,9 @@ func addPublishedSkill(server *mcp.Server, snapshot skillSnapshot) (SkillEntry, 
 		data := snapshot.files[name]
 		size := len(data)
 		files = append(files, SkillResource{URI: uri, Digest: "sha256:" + skillDigest(data), Size: &size})
-		mimeType := mime.TypeByExtension(path.Ext(name))
-		if name == skillMain {
+		extension := path.Ext(name)
+		mimeType := mime.TypeByExtension(extension)
+		if strings.EqualFold(extension, ".md") {
 			mimeType = "text/markdown"
 		}
 		resource := &mcp.Resource{URI: uri, Name: path.Base(name), MIMEType: mimeType}

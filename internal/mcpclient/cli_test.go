@@ -54,8 +54,8 @@ func TestMCPIntegrationCLI(t *testing.T) {
 	}
 	// UI locale changes reuse the live worker and preserve MCP payloads exactly.
 	englishDiscovery := out
-	_, englishJSONError, englishJSONCode := run(project, "", "mcp", "--json", "call", "fixture", "echo", "[]")
-	englishPayload, _, englishPayloadCode := run(project, "", "mcp", "call", "fixture", "echo", `{"message":"request timed out"}`)
+	_, englishJSONError, englishJSONCode := run(project, "", "mcp", "--json", "request", "fixture", "tools/call", "[]")
+	englishPayload, _, englishPayloadCode := run(project, "", "mcp", "request", "fixture", "tools/call", `{"name":"echo","arguments":{"message":"request timed out"}}`)
 	if englishPayloadCode != 0 {
 		t.Fatal("English payload failed")
 	}
@@ -68,11 +68,11 @@ func TestMCPIntegrationCLI(t *testing.T) {
 	if code != 0 || out != englishDiscovery {
 		t.Fatal("language changed discovery payload", out, err, code)
 	}
-	_, chineseJSONError, chineseJSONCode := run(project, "", "mcp", "--json", "call", "fixture", "echo", "[]")
+	_, chineseJSONError, chineseJSONCode := run(project, "", "mcp", "--json", "request", "fixture", "tools/call", "[]")
 	if englishJSONCode != 2 || chineseJSONCode != 2 || englishJSONError != chineseJSONError {
 		t.Fatal("locale changed machine diagnostics", englishJSONError, chineseJSONError)
 	}
-	out, err, code = run(project, "", "mcp", "call", "fixture", "echo", `{"message":"request timed out"}`)
+	out, err, code = run(project, "", "mcp", "request", "fixture", "tools/call", `{"name":"echo","arguments":{"message":"request timed out"}}`)
 	if code != 0 || out != englishPayload {
 		t.Fatal("tool result was translated", out, err, code)
 	}
@@ -85,7 +85,7 @@ func TestMCPIntegrationCLI(t *testing.T) {
 	if len(strings.Fields(string(starts))) != 1 {
 		t.Fatal("language change started a new server", string(starts))
 	}
-	_, err, code = run(project, "", "mcp", "call", "fixture", "echo", "[]")
+	_, err, code = run(project, "", "mcp", "request", "fixture", "tools/call", "[]")
 	if code != 2 || !strings.Contains(err, "工具参数必须为 JSON 对象") {
 		t.Fatal(err, code)
 	}
@@ -96,8 +96,8 @@ func TestMCPIntegrationCLI(t *testing.T) {
 	if code != 0 || !json.Valid([]byte(out)) || !strings.Contains(out, "inputSchema") {
 		t.Fatal(out, err, code)
 	}
-	request := `{"n":9007199254740993,"message":"中文 'quoted'"}`
-	out, err, code = run(child, request, "mcp", "call", "fixture", "echo")
+	request := `{"name":"echo","arguments":{"n":9007199254740993,"message":"中文 'quoted'"}}`
+	out, err, code = run(child, request, "mcp", "request", "fixture", "tools/call")
 	if code != 0 || !json.Valid([]byte(out)) || !strings.Contains(out, "9007199254740993") || !strings.Contains(out, "image/png") {
 		t.Fatal(out, err, code)
 	}
@@ -105,25 +105,25 @@ func TestMCPIntegrationCLI(t *testing.T) {
 	if len(strings.Fields(string(starts))) != 1 {
 		t.Fatal("changing the caller directory started a new server with the same configured cwd", string(starts))
 	}
-	out, err, code = run(project, "", "mcp", "call", "fixture", "fail", "{}")
+	out, err, code = run(project, "", "mcp", "request", "fixture", "tools/call", `{"name":"fail"}`)
 	if code != 4 || !json.Valid([]byte(out)) || !strings.Contains(out, `"isError": true`) {
 		t.Fatal(out, err, code)
 	}
 	args := filepath.Join(project, "args.json")
 	put(t, args, request)
-	out, err, code = run(project, "", "mcp", "--no-daemon", "call", "fixture", "echo", "--args-file", args)
+	out, err, code = run(project, "", "mcp", "--no-daemon", "request", "fixture", "tools/call", "--args-file", args)
 	if code != 0 || !strings.Contains(out, "9007199254740993") {
 		t.Fatal(out, err, code)
 	}
-	_, jsonError, jsonCode := run(project, "", "mcp", "--json", "call", "fixture", "echo", "[]")
+	_, jsonError, jsonCode := run(project, "", "mcp", "--json", "request", "fixture", "tools/call", "[]")
 	if jsonCode != 2 || !json.Valid([]byte(jsonError)) {
 		t.Fatal("structured diagnostic invalid", jsonError, jsonCode)
 	}
-	_, _, code = run(project, "", "mcp", "call", "fixture", "echo", "[]")
+	_, _, code = run(project, "", "mcp", "request", "fixture", "tools/call", "[]")
 	if code != 2 {
 		t.Fatal("bad JSON did not return 2", code)
 	}
-	_, _, code = run(project, "", "mcp", "--timeout", "100ms", "call", "fixture", "sleep", `{"millis":2000}`)
+	_, _, code = run(project, "", "mcp", "--timeout", "100ms", "request", "fixture", "tools/call", `{"name":"sleep","arguments":{"millis":2000}}`)
 	if code != 124 {
 		t.Fatal("timeout did not return 124", code)
 	}
@@ -197,7 +197,7 @@ func TestMCPIntegrationCLI(t *testing.T) {
 	}
 
 	// No JVM/Maven setup is needed for MCP commands, nor do old CLI syntaxes return.
-	_, _, code = run(project, "", "mcp", "call", "fixture", "echo", "{}", "--args-file", args)
+	_, _, code = run(project, "", "mcp", "request", "fixture", "tools/call", "{}", "--args-file", args)
 	if code != 2 {
 		t.Fatal("conflicting input sources accepted")
 	}

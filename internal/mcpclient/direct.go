@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -28,18 +29,19 @@ type ToolList struct {
 }
 type Connection interface {
 	List(context.Context) (ToolList, error)
-	ListSkillPage(context.Context, string) (SkillSummaryPage, error)
-	GetSkillEntry(context.Context, string) (SkillEntry, error)
-	ReadSkillResource(context.Context, string) (SkillFile, error)
+	Request(context.Context, string, json.RawMessage) (json.RawMessage, error)
 	Call(context.Context, string, json.RawMessage) (json.RawMessage, error)
 	Close() error
 }
 type direct struct {
-	session  *mcp.ClientSession
-	resolved Resolved
-	cleanup  func()
-	once     sync.Once
-	catalog  string
+	client     *mcp.Client
+	sendMu     sync.RWMutex
+	extensions sync.Map
+	session    *mcp.ClientSession
+	resolved   Resolved
+	cleanup    func()
+	once       sync.Once
+	catalog    string
 }
 type headerTransport struct {
 	base    http.RoundTripper
@@ -73,8 +75,19 @@ func Connect(ctx context.Context, r Resolved) (Connection, error) {
 			invalidateToolCatalog(context.WithoutCancel(ctx), d.catalog)
 		},
 	})
-	if err := registerSkillClient(client); err != nil {
-		return nil, err
+	d.client = client
+	// In this SDK version method dispatch reads the registry during a send.
+	client.AddSendingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			d.sendMu.RLock()
+			defer d.sendMu.RUnlock()
+			return next(ctx, method, req)
+		}
+	})
+	for _, method := range []string{skillsList, skillsGet, "resources/directory/read"} {
+		if err := d.registerExtension(method); err != nil {
+			return nil, fmt.Errorf("register MCP extension: %w", err)
+		}
 	}
 	var transport mcp.Transport
 	cleanup := func() {}
@@ -197,6 +210,11 @@ func (d *direct) List(ctx context.Context) (ToolList, error) {
 	return out, nil
 }
 func (d *direct) Call(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
+	return d.callTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+}
+
+func (d *direct) callTool(ctx context.Context, params *mcp.CallToolParams) (json.RawMessage, error) {
+	name := params.Name
 	if !d.resolved.Allows(name) {
 		return nil, failure("TOOL_DISABLED", "tool is disabled by configuration", 2)
 	}
@@ -211,7 +229,7 @@ func (d *direct) Call(ctx context.Context, name string, args json.RawMessage) (j
 	if _, found := tools.Find(name); !found {
 		return nil, failure("TOOL_NOT_FOUND", "tool not found; inspect server tools with tavi mcp info", 2)
 	}
-	result, err := d.session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+	result, err := d.session.CallTool(ctx, params)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ContextError(ctx, true)

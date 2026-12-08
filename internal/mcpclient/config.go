@@ -21,10 +21,10 @@ import (
 )
 
 const MaxMessage = 16 * 1024 * 1024
-const ClientVersion = "mcp-client-2"
+const ClientVersion = "mcp-client-3"
 
 type ServerConfig struct {
-	Skills        []string          `json:"skills,omitempty"`
+	Profile       string            `json:"profile,omitempty"`
 	Command       string            `json:"command,omitempty"`
 	Args          []string          `json:"args,omitempty"`
 	Cwd           string            `json:"cwd,omitempty"`
@@ -36,10 +36,11 @@ type ServerConfig struct {
 	IdleTimeout   string            `json:"idleTimeout,omitempty"`
 }
 type Config struct {
-	Servers map[string]json.RawMessage `json:"mcpServers"`
-	Path    string                     `json:"-"`
-	Project string                     `json:"-"`
-	Dir     string                     `json:"-"`
+	Servers  map[string]json.RawMessage `json:"mcpServers"`
+	Profiles map[string]json.RawMessage `json:"mcpServerProfiles"`
+	Path     string                     `json:"-"`
+	Project  string                     `json:"-"`
+	Dir      string                     `json:"-"`
 
 	projectConfigDir string
 }
@@ -111,8 +112,8 @@ func loadConfig(explicit, dir, home string) (*Config, configFile, error) {
 		return nil, file, failure("CONFIG_TOO_LARGE", fmt.Sprintf("configuration %q exceeds 16 MiB", selected), 2)
 	}
 	var cfg Config
-	if err = json.Unmarshal(bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf}), &cfg); err != nil || cfg.Servers == nil {
-		return nil, file, failure("CONFIG_INVALID", fmt.Sprintf("configuration %q: expected JSON object with mcpServers object", selected), 2)
+	if err = json.Unmarshal(bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf}), &cfg); err != nil || (cfg.Servers == nil && cfg.Profiles == nil) {
+		return nil, file, failure("CONFIG_INVALID", fmt.Sprintf("configuration %q: expected JSON object with mcpServers or mcpServerProfiles", selected), 2)
 	}
 	cfg.Path, err = filepath.EvalSymlinks(selected)
 	if err != nil {
@@ -204,34 +205,33 @@ func (c *Config) Resolve(name string) (Resolved, error) {
 		}
 	}
 	var skillRevision string
-	if server.Skills != nil {
-		if len(server.Args) > 0 || len(server.Env) > 0 || len(server.Headers) > 0 {
-			return Resolved{}, failure("CONFIG_INVALID", "skill publisher cannot specify args, env or headers", 2)
+	if server.Profile != "" {
+		if server.Command != "" || server.URL != "" || len(server.Args) > 0 || len(server.Env) > 0 || len(server.Headers) > 0 {
+			return Resolved{}, failure("CONFIG_INVALID", "a profile reference cannot specify command, url, args, env or headers: "+name, 2)
 		}
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return Resolved{}, err
 		}
-		library, err := OpenSkillLibrary(c.Path, false, c.Dir, home)
+		library, err := OpenSkillLibrary(c, home)
 		if err != nil {
 			return Resolved{}, err
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		names, sources, err := library.publisherSources(ctx, name)
+		profile, sources, err := library.publication(ctx, server.Profile)
 		cancel()
 		if err != nil {
 			return Resolved{}, err
 		}
-		server.Skills = names
-		skillRevision = digest(sources)
+		skillRevision = digest([]any{profile, sources})
 		server.Command, err = os.Executable()
 		if err != nil {
 			return Resolved{}, err
 		}
-		server.Args = []string{"mcp", "--config", c.Path, "serve", "--stdio", "--server", name}
+		server.Args = []string{"mcp-server", "--config", c.Path, "run", "--transport", "stdio", "--", server.Profile}
 	}
 	if (server.Command == "") == (server.URL == "") {
-		return Resolved{}, failure("CONFIG_INVALID", "server must specify exactly one of command or url: "+name, 2)
+		return Resolved{}, failure("CONFIG_INVALID", "server must specify exactly one of command, url or profile: "+name, 2)
 	}
 	if server.URL != "" {
 		u, e := url.Parse(server.URL)

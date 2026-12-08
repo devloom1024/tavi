@@ -215,12 +215,8 @@ func RunWorker(reader io.Reader) error {
 			switch req.Method {
 			case "list":
 				result, err = conn.List(requestCtx)
-			case "skill-list":
-				result, err = conn.ListSkillPage(requestCtx, req.Tool)
-			case "skill-get":
-				result, err = conn.GetSkillEntry(requestCtx, req.Tool)
-			case "skill-resource":
-				result, err = conn.ReadSkillResource(requestCtx, req.Tool)
+			case "request":
+				result, err = conn.Request(requestCtx, req.Tool, req.Args)
 			case "call":
 				var args json.RawMessage
 				args, err = ParseArguments(bytesReader(req.Args))

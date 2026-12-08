@@ -1,6 +1,6 @@
 # Tavi 使用指南
 
-在脚本和 agent 配置中使用正式命令 `tavi`，通过子命令选择要运行的工具。运行 `tavi --help` 查看命令列表，运行 `tavi help mcp call` 等命令查看具体用法。
+在脚本和 agent 配置中使用正式命令 `tavi`，通过子命令选择要运行的工具。运行 `tavi --help` 查看命令列表，运行 `tavi help mcp request` 等命令查看具体用法。
 
 ## 首次使用
 

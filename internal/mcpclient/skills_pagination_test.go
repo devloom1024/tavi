@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -53,6 +54,20 @@ func TestMCPWorkerListsLargeSkillCatalogWithPages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	type echoParams struct {
+		mcp.ParamsBase
+		Value json.RawMessage `json:"value"`
+	}
+	type echoResult struct {
+		mcp.ResultBase
+		Value json.RawMessage `json:"value"`
+	}
+	err = mcp.AddReceivingCustomMethod(server, "fixture/echo", func(_ context.Context, _ *mcp.ServerSession, params *echoParams) (*echoResult, error) {
+		return &echoResult{Value: params.Value}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
 	httpServer := httptest.NewServer(handler)
 	t.Cleanup(httpServer.Close)
@@ -71,15 +86,47 @@ func TestMCPWorkerListsLargeSkillCatalogWithPages(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer connection.Close()
-	summaries, err := ListSkillSummaries(ctx, connection)
-	if err != nil || len(summaries) != len(entries) {
-		t.Fatalf("large catalog could not cross worker IPC: %d summaries, %v", len(summaries), err)
+	cursor, count := "", 0
+	for {
+		params, _ := json.Marshal(listSkillsParams{Cursor: cursor})
+		raw, err := connection.Request(ctx, skillsList, params)
+		var page listSkillsResult
+		if err != nil || json.Unmarshal(raw, &page) != nil || len(page.Skills) == 0 {
+			t.Fatalf("could not read paged skill catalog: %v", err)
+		}
+		count += len(page.Skills)
+		if page.NextCursor == "" {
+			break
+		}
+		cursor = page.NextCursor
 	}
-	last := entries[len(entries)-1].Summary()
-	entry, err := FindSkillEntry(ctx, connection, last.Name)
-	if err != nil || entry.URI != last.URI || len(entry.Resources) == 0 {
-		t.Fatalf("last skill was not resolved through the paged worker: %s, %v", entry.URI, err)
+	if count != len(entries) {
+		t.Fatalf("catalog returned %d entries, want %d", count, len(entries))
 	}
+	last := entries[len(entries)-1].URI
+	params, _ := json.Marshal(getSkillParams{URI: last})
+	raw, err := connection.Request(ctx, skillsGet, params)
+	var entry getSkillResult
+	if err != nil || json.Unmarshal(raw, &entry) != nil || entry.Skill.URI != last || len(entry.Skill.Resources) == 0 {
+		t.Fatalf("last skill was not resolved through the paged worker: %s, %v", entry.Skill.URI, err)
+	}
+	// Extension registration and ordinary requests share one worker session.
+	var calls sync.WaitGroup
+	for range 2 {
+		calls.Go(func() {
+			result, err := connection.Request(ctx, "fixture/echo", json.RawMessage(`{"value":9007199254740993}`))
+			var echoed echoResult
+			if err != nil || json.Unmarshal(result, &echoed) != nil || string(echoed.Value) != "9007199254740993" {
+				t.Errorf("extension request lost its result: %s, %v", result, err)
+			}
+		})
+		calls.Go(func() {
+			if _, err := connection.Request(ctx, "ping", json.RawMessage(`{}`)); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	calls.Wait()
 }
 
 func largeSkillCatalog(t *testing.T) []SkillEntry {

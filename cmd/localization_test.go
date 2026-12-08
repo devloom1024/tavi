@@ -21,7 +21,7 @@ func TestBilingualHelpIncludesTranslatedHeadingsAndFlags(t *testing.T) {
 	for _, language := range []string{"en", "zh-CN"} {
 		t.Run(language, func(t *testing.T) {
 			t.Setenv("TAVI_LANG", language)
-			for _, args := range [][]string{{"--help"}, {"help", "mcp", "call"}, {"mcp", "restart", "--help"}, {"toolchain", "init", "--help"}, {"open", "--help"}} {
+			for _, args := range [][]string{{"--help"}, {"help", "mcp", "request"}, {"mcp", "restart", "--help"}, {"toolchain", "init", "--help"}, {"open", "--help"}} {
 				var out bytes.Buffer
 				if err := Execute(context.Background(), args, strings.NewReader(""), &out, &out); err != nil {
 					t.Fatal(err)
@@ -69,7 +69,7 @@ func TestBilingualErrorsAndJSONDiagnostics(t *testing.T) {
 	for _, language := range []string{"en", "zh-CN"} {
 		t.Setenv("TAVI_LANG", language)
 		var out, diag bytes.Buffer
-		err := Execute(context.Background(), []string{"mcp", "call", "server", "tool", "[]"}, strings.NewReader(""), &out, &diag)
+		err := Execute(context.Background(), []string{"mcp", "request", "server", "tools/call", "[]"}, strings.NewReader(""), &out, &diag)
 		var coded interface{ ExitCode() int }
 		if !errors.As(err, &coded) || coded.ExitCode() != 2 || !strings.Contains(err.Error(), "INVALID_JSON_ARGUMENTS") {
 			t.Fatal(err)
@@ -81,7 +81,7 @@ func TestBilingualErrorsAndJSONDiagnostics(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatal(err)
 		}
-		err = Execute(context.Background(), []string{"mcp", "--json", "call", "server", "tool", "[]"}, strings.NewReader(""), &out, &diag)
+		err = Execute(context.Background(), []string{"mcp", "--json", "request", "server", "tools/call", "[]"}, strings.NewReader(""), &out, &diag)
 		if err == nil || !json.Valid([]byte(err.Error())) {
 			t.Fatal(err)
 		}
@@ -108,7 +108,7 @@ func TestChineseParsingDiagnosticsPreserveInput(t *testing.T) {
 	}{
 		{[]string{"request timed out"}, "未知命令"},
 		{[]string{"mcp", "--bad"}, "未知选项"},
-		{[]string{"mcp", "call"}, "需要 2 至 3 个参数"},
+		{[]string{"mcp", "request"}, "需要 2 至 3 个参数"},
 		{[]string{"open"}, "需要 1 至 2 个参数"},
 		{[]string{"toolchain", "init", "--bad"}, "未知选项"},
 		{[]string{"help", "missing"}, "未知的帮助主题"},

@@ -61,7 +61,7 @@ tavi logs follow
 ```powershell
 # PowerShell：仅改变当前终端及其后续进程的显示语言
 $env:TAVI_LANG = 'zh-CN'
-tavi help mcp call
+tavi help mcp request
 $env:TAVI_LANG = 'en'
 tavi toolchain info
 Remove-Item Env:TAVI_LANG  # 恢复自动选择

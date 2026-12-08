@@ -99,7 +99,7 @@ func NewCommand() *cobra.Command {
 	grep.Flags().StringVar(&grepServer, "server", "", "Search only the selected server")
 	grep.Flags().BoolVar(&cached, "cached", false, "Read local tool catalogs without connecting")
 	var argsFile string
-	call := &cobra.Command{Use: "call <server> <tool> [json]", Short: "Call a tool; output the complete MCP result as JSON", Args: count(2, 3), RunE: func(c *cobra.Command, a []string) error {
+	request := &cobra.Command{Use: "request <server> <method> [json]", Short: "Send an MCP request; output the result as JSON", Args: count(2, 3), RunE: func(c *cobra.Command, a []string) error {
 		if len(a) == 3 && argsFile != "" {
 			return invalid("inline JSON and --args-file are mutually exclusive")
 		}
@@ -150,7 +150,7 @@ func NewCommand() *cobra.Command {
 		defer connection.Close()
 		requestCtx, finish := context.WithTimeout(c.Context(), o.timeout)
 		defer finish()
-		result, e := connection.Call(requestCtx, a[1], parsed.data)
+		result, e := connection.Request(requestCtx, a[1], parsed.data)
 		if len(result) > 0 {
 			if outputErr := writeJSON(c.OutOrStdout(), result); outputErr != nil {
 				return outputErr
@@ -158,11 +158,9 @@ func NewCommand() *cobra.Command {
 		}
 		return e
 	}}
-	call.Flags().StringVar(&argsFile, "args-file", "", "Read JSON arguments from a file")
-	root.AddCommand(info, grep, call)
+	request.Flags().StringVar(&argsFile, "args-file", "", "Read JSON arguments from a file")
+	root.AddCommand(info, grep, request)
 	addManagement(root, &o)
-	addSkills(root, &o)
-	addSkillPublisher(root, &o)
 	root.CompletionOptions.DisableDefaultCmd = true
 	return root
 }
@@ -172,13 +170,17 @@ func FormatError(cmd *cobra.Command, err error) error {
 	if err == nil {
 		return nil
 	}
-	for cmd != nil && (cmd.Name() != "mcp" || cmd.Parent() != cmd.Root()) {
+	selected := cmd
+	for cmd != nil && ((cmd.Name() != "mcp" && cmd.Name() != "mcp-server") || cmd.Parent() != cmd.Root()) {
 		cmd = cmd.Parent()
 	}
 	if cmd == nil {
 		return err
 	}
 	jsonOutput, _ := cmd.PersistentFlags().GetBool("json")
+	if cmd.Name() == "mcp-server" {
+		jsonOutput, _ = selected.Flags().GetBool("json")
+	}
 	var typed *mcpclient.Error
 	if !errors.As(err, &typed) {
 		if cmd.Root().Context().Err() != nil {

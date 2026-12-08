@@ -70,7 +70,7 @@ func randomID() string {
 const maxSkillTransportMessage = 2 * MaxMessage
 
 func workerResponseLimit(method string) int {
-	if method == "skill-resource" {
+	if method == "request" {
 		return maxSkillTransportMessage
 	}
 	return MaxMessage
@@ -137,13 +137,17 @@ func rpc(ctx context.Context, state State, method, tool string, args json.RawMes
 		timeout = time.Until(d)
 		conn.SetDeadline(d)
 	}
+	operation := method
+	if method == "request" && tool == "tools/call" {
+		operation = "call"
+	}
 	request := wireRequest{Version: wireVersion, ID: randomID(), Token: state.Token, Method: method, Tool: tool, Args: args, Timeout: timeout}
 	if err = writeFrame(conn, request); err != nil {
-		return nil, rpcFailure(ctx, method, err)
+		return nil, rpcFailure(ctx, operation, err)
 	}
 	var response wireResponse
 	if err = readFrameLimit(conn, &response, workerResponseLimit(method)); err != nil {
-		return nil, rpcFailure(ctx, method, err)
+		return nil, rpcFailure(ctx, operation, err)
 	}
 	if response.ID != request.ID || response.Version != wireVersion {
 		return nil, failure("IPC_PROTOCOL_ERROR", "invalid worker response", 3)

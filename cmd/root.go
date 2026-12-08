@@ -72,6 +72,7 @@ func NewRootCmd() *cobra.Command {
 	registerModules(root,
 		commandModule{command: mvn, config: newMavenConfigQuery()},
 		commandModule{command: mcp, config: &configQuery{command: mcpcli.NewConfigCommand(), summary: mcpcli.ConfigSummary}},
+		commandModule{command: mcpcli.NewServerCommand()},
 		newOpenModule(),
 		newToolchainModule(),
 		commandModule{command: newSSHCommand()},

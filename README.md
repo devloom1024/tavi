@@ -1,6 +1,6 @@
 # Tavi
 
-Tavi（读作「塔维」）是供 agent 和终端用户使用的命令行工具集。它可以按项目选择 Maven 工具链、发现和调用 MCP 工具，以及用 VS Code 或 IntelliJ IDEA 打开目录。
+Tavi（读作「塔维」）是供 agent 和终端用户使用的命令行工具集。它可以按项目选择 Maven 工具链、发现、调用和发布 MCP 工具，以及用 VS Code 或 IntelliJ IDEA 打开目录。
 
 ## 安装并验证
 
@@ -37,12 +37,14 @@ tavi mvn clean test
 
 ### 调用 MCP 工具
 
-配置已有 Server 后，先查看可用工具，再用实际工具名和参数文件发起调用。示例中的 Server 名为 `local`。配置示例见 [MCP 快速接入](docs/guides/mcp.md#快速接入)。
+配置已有 Server 后，先查看可用工具，再用实际工具名和方法参数发起调用。示例中的 Server 名为 `local`。配置示例见 [MCP 快速接入](docs/guides/mcp.md#快速接入)。
 
 ```text
 tavi mcp info local
-tavi mcp call local tool_name --args-file request.json
+tavi mcp request local tools/call '{"name":"tool_name","arguments":{}}'
 ```
+
+Tavi 也可以启动 stdio 或 Streamable HTTP 服务，发布技能和 Gateway 工具。[MCP 服务与技能指南](docs/guides/mcp-skills.md)
 
 ### 打开项目目录
 

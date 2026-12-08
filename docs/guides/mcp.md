@@ -37,12 +37,12 @@
 
 ### 发现并调用工具
 
-以下使用 Server 名 `local`。使用远程示例时改为 `remote`。从列表中选择实际工具名替换 `tool_name`，根据 Schema 把参数对象写入 `request.json`。无参数的工具可以使用 `{}`。
+以下使用 Server 名 `local`。使用远程示例时改为 `remote`。从列表中选择实际工具名替换 `tool_name`，根据 Schema 构造 `arguments`。使用文件时，把方法参数对象 `{"name":"tool_name","arguments":{}}` 写入 `request.json`。
 
 ```text
 tavi mcp info local
 tavi mcp info local tool_name
-tavi mcp call local tool_name --args-file request.json
+tavi mcp request local tools/call --args-file request.json
 ```
 
 默认在首次连接时自动创建后台 worker，后续命令可以复用连接。没有在途请求且空闲 60 秒后自动关闭。
@@ -58,7 +58,7 @@ tavi mcp call local tool_name --args-file request.json
 
 项目配置从当前目录向上查找，在最近的 Git 根目录停止并包含根目录本身。没有 Git 时，到最近的 `.tavi/configs/` 所在目录为止。每次调用只使用选中的一份配置。显式路径不存在或选中的配置无法读取或解析时会报告文件路径。
 
-普通 MCP Server 必须且只能指定 `command` 或 `url`。Tavi 自带的技能发布端通过 `skills` 字段指定所分配的技能，见[技能发布指南](mcp-skills.md)。只在访问某 Server 时展开和验证它的环境变量引用，另一个 Server 缺少变量不会阻止指定调用；全量发现则逐个记录失败。
+客户端条目从 `command`、`url`、`profile` 选择一项。本地 `profile` 引用 `mcpServerProfiles`，由 Tavi 自动启动 stdio 服务。HTTP 服务使用 `url`。发布配置见 [MCP 服务与技能指南](mcp-skills.md)。只在访问某 Server 时展开和验证它的环境变量引用，另一个 Server 缺少变量不会阻止指定调用；全量发现则逐个记录失败。
 
 `tavi config mcp` 显示选中的配置文件和各 Server 声明的传输方式。`tavi config mcp <server> --config <path>` 可指定配置文件并验证一个 Server；省略 `--config` 时沿用上面的自动查找顺序。查询在本地完成，显示空闲超时及可展示的工作目录。环境变量值、HTTP 请求头、URL 和启动参数省略。
 
@@ -99,7 +99,7 @@ Windows 支持常见 `.cmd` / `.bat` 启动器，但参数或脚本路径包含�
 | `tavi mcp info <server>` | 只访问指定 Server，列出可用工具 |
 | `tavi mcp info <server> <tool>` | 输出该工具完整定义与 inputSchema |
 | `tavi mcp grep "*search*"` | 按工具名或 server/tool 名称搜索 |
-| `tavi mcp call <server> <tool> [json]` | 调用工具，默认输出完整结果 JSON |
+| `tavi mcp request <server> <method> [json]` | 发送一条 MCP 请求，输出结果 JSON |
 | `tavi mcp status [server]` | 查看当前项目已存在的 worker，不启动 Server |
 | `tavi mcp stop [server]` | 停止当前项目 worker 并取消其在途请求 |
 | `tavi mcp start <server>` | 建立或复用当前配置与 cwd 对应的连接，不调用业务工具 |
@@ -117,7 +117,7 @@ Windows 支持常见 `.cmd` / `.bat` 启动器，但参数或脚本路径包含�
 | `--start-timeout` | `45s` | worker 启动及锁等待期限；显式 start/restart 的锁等待和启动阶段分别计时 |
 | `--idle-timeout` | Server 配置或 `60s` | 覆盖 worker 空闲回收期限，`0` 禁用 |
 | `--concurrency` | `5` | 全量发现并发上限，范围 1–64 |
-| `call --args-file` | 未设置 | 从文件读取工具参数 |
+| `request --args-file` | 未设置 | 从文件读取 MCP 方法参数 |
 | `status/stop --id` | 未设置 | 精确选择一个 worker 实例 ID，与 Server 名互斥 |
 | `status/stop --all-projects` | 关闭 | 显式扩大到当前 runtime 目录内的所有项目 |
 | `restart --drain-timeout` | `30s` | 等待在途请求完成的最长时间，必须大于 0 |
@@ -141,20 +141,20 @@ tavi mcp info local search
 
 ```powershell
 # PowerShell：复杂输入推荐文件或管道，避免外部命令参数转义
-Get-Content -Raw request.json | tavi mcp call local tool_name
-tavi mcp call local tool_name --args-file request.json
+Get-Content -Raw request.json | tavi mcp request local tools/call
+tavi mcp request local tools/call --args-file request.json
 ```
 
 ```bash
-tavi mcp call local tool_name '{"key":"value"}'
-cat request.json | tavi mcp call local tool_name
+tavi mcp request local tools/call '{"name":"tool_name","arguments":{"key":"value"}}'
+cat request.json | tavi mcp request local tools/call
 ```
 
-内联 JSON 和 --args-file 互斥；只在二者都未指定时读取 stdin。终端中无参数时使用空对象；空管道也视为空对象。参数必须是 JSON 对象，保留输入中的数字精度。配置、输入和单条 IPC 消息上限为 16 MiB（IPC 包含元数据开销）。
+内联 JSON 和 `--args-file` 互斥，二者都未指定时从 stdin 读取。终端中无参数或管道为空时使用空对象。方法参数必须是 JSON 对象，工具参数保留输入中的数字精度。配置、输入和 IPC 请求上限为 16 MiB（IPC 包含元数据开销），`request` 的 IPC 响应上限为 32 MiB。
 
 ### 输出和退出码
 
-call 的 stdout 是完整 MCP 结果，保留 content、structuredContent、isError 和非文本数据。info/grep 默认简洁文本，--json 返回稳定的分组结构。日志和诊断走 stderr，不能作为协议结果解析。
+`request` 的 stdout 输出 MCP 结果。工具结果保留 `content`、`structuredContent`、`isError` 和非文本数据，`info` 和 `grep` 的 `--json` 返回分组结构。日志和诊断写入 stderr。
 
 面向人的 worker 状态和错误提示支持中英文，使用 `TAVI_LANG=zh-CN` 或 `TAVI_LANG=en` 切换；完整选择规则见 [显示语言](configuration.md#显示语言)。JSON 结果、JSON 诊断、错误码以及 Server 返回的内容与工具定义不翻译。`TAVI_LANG` 不自动继承到 stdio Server，也不影响 worker 身份；显式配置的 Server env/header 引用仍按配置生效。
 
@@ -214,7 +214,7 @@ tavi mcp restart local --cancel-active
 
 ```bash
 # 需要较长的工具请求
-tavi mcp --timeout 10m call local slow_tool --args-file request.json
+tavi mcp --timeout 10m request local tools/call '{"name":"slow_tool","arguments":{}}'
 
 # 保留进程内状态，直到显式停止
 tavi mcp --idle-timeout 0 info local
@@ -232,7 +232,7 @@ stdio 回收关闭输入流、等待退出，必要时清理自有进程树；HT
 连接前可以用 `tavi config mcp <server>` 核对选中的配置文件、传输方式和空闲超时。
 
 - 支持 stdio 和 Streamable HTTP，以及 SDK 支持的对应新旧协议版本；不提供已弃用的独立 HTTP+SSE 传输。
-- 不内置交互式 OAuth、模型 sampling、resources/prompts 命令。需要额外交互的工具返回 INPUT_REQUIRED。
+- `request` 支持资源、提示词和技能等 MCP 方法，握手及会话管理由客户端负责。需要额外交互的工具返回 `INPUT_REQUIRED`。HTTP 支持请求头认证。
 - Server 的 stdout 必须仅包含 MCP 协议。为防止 Server 输出污染结果或泄露配置，本版不转发其 stderr；连接失败时可用 --no-daemon 缩小问题范围，并独立检查 Server。
 - WORKER_UNAVAILABLE 表示已有进程无法确认健康；不会按一个陈旧 PID 盲目终止进程或自动重放调用。
 - 管理范围限于本机当前 runtime 目录内由 tavi 建立的 worker；跨项目须显式选择。停止 HTTP 连接不停止远程 Server，也不停止此前通过 IDE 工具启动的业务应用。
