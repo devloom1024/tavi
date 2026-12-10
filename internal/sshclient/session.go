@@ -6,10 +6,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -29,6 +31,7 @@ const (
 
 type State struct {
 	ID          string        `json:"id"`
+	Name        string        `json:"name,omitempty"`
 	Profile     string        `json:"profile"`
 	PID         int           `json:"pid,omitempty"`
 	Status      SessionStatus `json:"status"`
@@ -40,6 +43,58 @@ type State struct {
 	Forwardings []Forwarding  `json:"forwardings,omitempty"`
 	Attached    bool          `json:"attached"`
 	LastError   string        `json:"lastError,omitempty"`
+}
+
+type StartOptions struct {
+	Name      string
+	Reuse     bool
+	NoForward bool
+}
+
+// ShortID returns a compact display prefix for a session ID.
+func ShortID(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}
+
+func validateSessionName(name string) error {
+	if name == "" {
+		return nil
+	}
+	if strings.TrimSpace(name) != name {
+		return sshError(CodeConfigInvalid, "session name cannot have leading or trailing whitespace", 2, nil)
+	}
+	if strings.ContainsAny(name, " \t\r\n/\\\x00") {
+		return sshError(CodeConfigInvalid, "session name cannot contain spaces, slashes, or control characters", 2, nil)
+	}
+	return nil
+}
+
+func ambiguousSessionError(ref string, candidates []State) *Error {
+	sorted := append([]State(nil), candidates...)
+	sort.Slice(sorted, func(i, j int) bool {
+		if !sorted[i].StartedAt.Equal(sorted[j].StartedAt) {
+			return sorted[i].StartedAt.Before(sorted[j].StartedAt)
+		}
+		return sorted[i].ID < sorted[j].ID
+	})
+	parts := make([]string, 0, len(sorted))
+	for _, c := range sorted {
+		desc := ShortID(c.ID)
+		meta := []string{c.Profile}
+		if c.Name != "" {
+			meta = append(meta, c.Name)
+		}
+		meta = append(meta, string(c.Status))
+		parts = append(parts, fmt.Sprintf("%s (%s)", desc, strings.Join(meta, ", ")))
+	}
+	msg := fmt.Sprintf("multiple active sessions match %q: %s; specify a longer session ID or alias", ref, strings.Join(parts, ", "))
+	if ref == "" {
+		msg = fmt.Sprintf("multiple active sessions available: %s; specify a session ID or alias", strings.Join(parts, ", "))
+	}
+	return &Error{Code: CodeSessionAmbiguous, Message: msg, Exit: 2, Candidates: sorted}
 }
 
 type ExecResult struct {
@@ -99,22 +154,45 @@ func randomID() string {
 }
 
 func (m *Manager) Start(ctx context.Context, name string) (State, error) {
-	p, err := m.profiles.Profile(name)
+	return m.StartWithOptions(ctx, name, StartOptions{})
+}
+
+func (m *Manager) StartWithOptions(ctx context.Context, profileRef string, opts StartOptions) (State, error) {
+	name, p, err := m.profiles.ResolveProfile(profileRef)
 	if err != nil {
 		return State{}, err
 	}
+	if err := validateSessionName(opts.Name); err != nil {
+		return State{}, err
+	}
+	if opts.NoForward {
+		p.Forwardings = nil
+	}
 	m.mu.Lock()
-	for _, s := range m.sessions {
-		s.mu.Lock()
-		same := s.Profile == name && s.Status != StatusStopped && s.Status != StatusLost
-		snapshot := s.State
-		s.mu.Unlock()
-		if same {
-			m.mu.Unlock()
-			return snapshot, nil
+	if opts.Name != "" {
+		for _, s := range m.sessions {
+			s.mu.Lock()
+			conflict := s.Name == opts.Name && s.Status != StatusStopped && s.Status != StatusLost
+			s.mu.Unlock()
+			if conflict {
+				m.mu.Unlock()
+				return State{}, sshError(CodeSessionConflict, fmt.Sprintf("session name %q is already in use", opts.Name), 2, nil)
+			}
 		}
 	}
-	s := &Session{State: State{ID: randomID(), Profile: name, Status: StatusStarting, StartedAt: m.now(), LastUsedAt: m.now(), Forwardings: append([]Forwarding(nil), p.Forwardings...)}, profile: p, runtime: m.runtime, token: randomID(), active: map[string]context.CancelFunc{}}
+	if opts.Reuse {
+		for _, s := range m.sessions {
+			s.mu.Lock()
+			same := s.Profile == name && s.Status != StatusStopped && s.Status != StatusLost
+			snapshot := s.State
+			s.mu.Unlock()
+			if same {
+				m.mu.Unlock()
+				return snapshot, nil
+			}
+		}
+	}
+	s := &Session{State: State{ID: randomID(), Name: opts.Name, Profile: name, Status: StatusStarting, StartedAt: m.now(), LastUsedAt: m.now(), Forwardings: append([]Forwarding(nil), p.Forwardings...)}, profile: p, runtime: m.runtime, token: randomID(), active: map[string]context.CancelFunc{}}
 	s.onExpire = func() { m.expire(s.ID) }
 	m.sessions[s.ID] = s
 	m.mu.Unlock()
@@ -167,7 +245,11 @@ func (m *Manager) Start(ctx context.Context, name string) (State, error) {
 }
 
 func (m *Manager) Connect(ctx context.Context, name string) (State, error) {
-	state, err := m.Start(ctx, name)
+	return m.ConnectWithOptions(ctx, name, StartOptions{})
+}
+
+func (m *Manager) ConnectWithOptions(ctx context.Context, name string, opts StartOptions) (State, error) {
+	state, err := m.StartWithOptions(ctx, name, opts)
 	if err != nil {
 		return State{}, err
 	}
@@ -284,10 +366,10 @@ func (m *Manager) Restart(ctx context.Context, id string, force bool) (State, er
 			return State{}, err
 		}
 	}
-	if err := m.end(ctx, id, force); err != nil {
+	if err := m.end(ctx, s.ID, force); err != nil {
 		return State{}, err
 	}
-	return m.Start(ctx, s.Profile)
+	return m.StartWithOptions(ctx, s.Profile, StartOptions{Name: s.Name})
 }
 
 func (m *Manager) end(ctx context.Context, id string, force bool) error {
@@ -405,14 +487,55 @@ func (m *Manager) List() []State {
 	sort.Slice(out, func(i, j int) bool { return out[i].Profile < out[j].Profile })
 	return out
 }
-func (m *Manager) session(id string) (*Session, error) {
+func (m *Manager) session(ref string) (*Session, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s, ok := m.sessions[id]
-	if !ok {
-		return nil, sshError(CodeWorkerUnavailable, "session worker is unavailable", 3, nil)
+	if s, ok := m.sessions[ref]; ok {
+		return s, nil
 	}
-	return s, nil
+	var byName []*Session
+	var byPrefix []*Session
+	for _, s := range m.sessions {
+		s.mu.Lock()
+		active := s.Status != StatusStopped
+		name := s.Name
+		id := s.ID
+		s.mu.Unlock()
+		if !active {
+			continue
+		}
+		if name != "" && name == ref {
+			byName = append(byName, s)
+		}
+		if ref != "" && strings.HasPrefix(id, ref) {
+			byPrefix = append(byPrefix, s)
+		}
+	}
+	if len(byName) == 1 {
+		return byName[0], nil
+	}
+	if len(byName) > 1 {
+		states := make([]State, 0, len(byName))
+		for _, s := range byName {
+			s.mu.Lock()
+			states = append(states, s.State)
+			s.mu.Unlock()
+		}
+		return nil, ambiguousSessionError(ref, states)
+	}
+	if len(byPrefix) == 1 {
+		return byPrefix[0], nil
+	}
+	if len(byPrefix) > 1 {
+		states := make([]State, 0, len(byPrefix))
+		for _, s := range byPrefix {
+			s.mu.Lock()
+			states = append(states, s.State)
+			s.mu.Unlock()
+		}
+		return nil, ambiguousSessionError(ref, states)
+	}
+	return nil, sshError(CodeWorkerUnavailable, "session worker is unavailable", 3, nil)
 }
 func (m *Manager) remove(id string) { m.mu.Lock(); delete(m.sessions, id); m.mu.Unlock() }
 func (s *Session) scheduleExpiryLocked() {

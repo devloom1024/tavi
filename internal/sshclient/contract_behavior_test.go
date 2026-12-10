@@ -544,14 +544,18 @@ func runManagerBasicScenario(t *testing.T, id string) error {
 			return fmt.Errorf("incomplete start state: %#v", state)
 		}
 	case "SSH-031":
-		again, err := m.Start(context.Background(), "production/api")
+		again, err := m.StartWithOptions(context.Background(), "production/api", StartOptions{Reuse: true})
 		if err != nil || again.ID != state.ID || len(connector.connections) != 1 {
-			return fmt.Errorf("start was not idempotent: first=%s again=%s connections=%d err=%v", state.ID, again.ID, len(connector.connections), err)
+			return fmt.Errorf("start --reuse was not idempotent: first=%s again=%s connections=%d err=%v", state.ID, again.ID, len(connector.connections), err)
 		}
 	case "SSH-032":
-		again, err := m.Start(context.Background(), "production/api")
-		if err != nil || again.ID != state.ID || len(connector.connections) != 1 {
-			return fmt.Errorf("parallel default session was created: %#v", again)
+		firstAttached, err := m.Attach(state.ID)
+		if err != nil || !firstAttached.Attached {
+			return fmt.Errorf("initial session attach failed: %#v %v", firstAttached, err)
+		}
+		second, err := m.Connect(context.Background(), "production/api")
+		if err != nil || second.ID == state.ID || !second.Attached || len(connector.connections) != 2 {
+			return fmt.Errorf("parallel default session was not created independently: first=%s second=%#v connections=%d err=%v", state.ID, second, len(connector.connections), err)
 		}
 	case "SSH-040":
 		_ = state
@@ -1210,6 +1214,13 @@ func runErrorMappingScenario(t *testing.T, id string) error {
 		m, _, _ := newManagerFixture(t)
 		_, err := m.Exec(context.Background(), "unknown", "noop")
 		return assertCode(err, CodeWorkerUnavailable)
+	case "SSH-075-12":
+		dir := shortRuntimeDir(t)
+		m := &RuntimeManager{Config: testConfig(), Runtime: dir}
+		_ = m.writeState(workerDiskState{State: State{ID: "ab11111111", Profile: "production/api", Status: StatusReady}, Endpoint: filepath.Join(dir, "a.sock")}, "t1")
+		_ = m.writeState(workerDiskState{State: State{ID: "ab22222222", Profile: "production/api", Status: StatusReady}, Endpoint: filepath.Join(dir, "b.sock")}, "t2")
+		_, err := m.ResolveSession("ab")
+		return assertCode(err, CodeSessionAmbiguous)
 	default:
 		return fmt.Errorf("unknown error mapping %s", id)
 	}

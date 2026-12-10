@@ -6,12 +6,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,13 +38,14 @@ type workerDiskState struct {
 	TokenDigest string `json:"tokenDigest"`
 }
 type workerBootstrap struct {
-	Profile    Profile    `json:"profile"`
-	Name       string     `json:"name"`
-	Credential Credential `json:"credential,omitempty"`
-	ID         string     `json:"id"`
-	Token      string     `json:"token"`
-	Runtime    string     `json:"runtime"`
-	Endpoint   string     `json:"endpoint"`
+	Profile     Profile    `json:"profile"`
+	Name        string     `json:"name"`
+	SessionName string     `json:"sessionName,omitempty"`
+	Credential  Credential `json:"credential,omitempty"`
+	ID          string     `json:"id"`
+	Token       string     `json:"token"`
+	Runtime     string     `json:"runtime"`
+	Endpoint    string     `json:"endpoint"`
 }
 type slotOwner struct {
 	PID       int       `json:"pid"`
@@ -159,30 +162,64 @@ func (m *RuntimeManager) getCredential(ctx context.Context, name string, p Profi
 }
 
 func (m *RuntimeManager) Start(ctx context.Context, name string) (State, error) {
-	p, err := m.Config.Profile(name)
+	return m.StartWithOptions(ctx, name, StartOptions{})
+}
+
+func (m *RuntimeManager) StartWithOptions(ctx context.Context, profileRef string, opts StartOptions) (State, error) {
+	name, p, err := m.Config.ResolveProfile(profileRef)
 	if err != nil {
 		return State{}, err
+	}
+	if err := validateSessionName(opts.Name); err != nil {
+		return State{}, err
+	}
+	if opts.NoForward {
+		p.Forwardings = nil
 	}
 	logger := logging.FromContext(ctx)
 	if logger != nil {
 		logger = logger.WithComponent("ssh-runtime")
-		logger.Event(ctx, "info", "session.starting", "SSH session is starting", "started", map[string]any{"profile": name})
+		logger.Event(ctx, "info", "session.starting", "SSH session is starting", "started", map[string]any{"profile": name, "session_name": opts.Name})
 	}
-	unlock, err := m.profileLock(ctx, name)
-	if err != nil {
-		return State{}, err
+	if opts.Reuse {
+		unlock, err := m.profileLock(ctx, name)
+		if err != nil {
+			return State{}, err
+		}
+		defer unlock()
 	}
-	defer unlock()
-	if old, ok := m.find(name); ok {
-		if live, e := m.ping(ctx, old); e == nil {
-			if logger != nil {
-				logger.Event(ctx, "info", "session.ready", "SSH session is already ready", "success", map[string]any{"profile": name, "session_id": live.ID, "reused": true})
+	if opts.Name != "" {
+		unlockName, err := m.profileLock(ctx, "session-name:"+opts.Name)
+		if err != nil {
+			return State{}, err
+		}
+		defer unlockName()
+		for _, old := range m.scanDiskStates() {
+			if old.Name != opts.Name || old.Status == StatusStopped {
+				continue
 			}
-			return live, nil
-		} else if processAliveRuntime(old.PID) {
-			return State{}, sshError(CodeWorkerUnavailable, "worker is alive but not responding", 3, e)
-		} else {
+			if _, e := m.ping(ctx, old); e == nil || processAliveRuntime(old.PID) {
+				return State{}, sshError(CodeSessionConflict, fmt.Sprintf("session name %q is already in use", opts.Name), 2, nil)
+			}
 			m.cleanup(old)
+		}
+	}
+	if opts.Reuse {
+		var unavailableErr error
+		for _, old := range m.findAllByProfile(name) {
+			if live, e := m.ping(ctx, old); e == nil {
+				if logger != nil {
+					logger.Event(ctx, "info", "session.ready", "SSH session is already ready", "success", map[string]any{"profile": name, "session_id": live.ID, "reused": true})
+				}
+				return live, nil
+			} else if processAliveRuntime(old.PID) {
+				unavailableErr = sshError(CodeWorkerUnavailable, "worker is alive but not responding", 3, e)
+			} else {
+				m.cleanup(old)
+			}
+		}
+		if unavailableErr != nil {
+			return State{}, unavailableErr
 		}
 	}
 	cred, err := m.getCredential(ctx, name, p)
@@ -214,7 +251,7 @@ func (m *RuntimeManager) Start(ctx context.Context, name string) (State, error) 
 		_, _ = cmd.Process.Wait()
 		close(waitDone)
 	}()
-	state := workerDiskState{State: State{ID: id, Profile: name, PID: cmd.Process.Pid, Status: StatusStarting, StartedAt: m.now(), LastUsedAt: m.now()}, Endpoint: endpoint}
+	state := workerDiskState{State: State{ID: id, Name: opts.Name, Profile: name, PID: cmd.Process.Pid, Status: StatusStarting, StartedAt: m.now(), LastUsedAt: m.now()}, Endpoint: endpoint}
 	if err = m.writeState(state, token); err != nil {
 		_ = cmd.Process.Kill()
 		<-waitDone
@@ -224,7 +261,7 @@ func (m *RuntimeManager) Start(ctx context.Context, name string) (State, error) 
 	defer cancelStart()
 	encErr := make(chan error, 1)
 	go func() {
-		encErr <- json.NewEncoder(stdin).Encode(workerBootstrap{Profile: p, Name: name, Credential: cred, ID: id, Token: token, Runtime: m.Runtime, Endpoint: endpoint})
+		encErr <- json.NewEncoder(stdin).Encode(workerBootstrap{Profile: p, Name: name, SessionName: opts.Name, Credential: cred, ID: id, Token: token, Runtime: m.Runtime, Endpoint: endpoint})
 		_ = stdin.Close()
 	}()
 	select {
@@ -267,7 +304,11 @@ func (m *RuntimeManager) Start(ctx context.Context, name string) (State, error) 
 	return State{}, sshError(CodeWorkerUnavailable, "SSH worker did not become ready", 3, nil)
 }
 func (m *RuntimeManager) Connect(ctx context.Context, name string) (State, error) {
-	s, err := m.Start(ctx, name)
+	return m.ConnectWithOptions(ctx, name, StartOptions{})
+}
+
+func (m *RuntimeManager) ConnectWithOptions(ctx context.Context, name string, opts StartOptions) (State, error) {
+	s, err := m.StartWithOptions(ctx, name, opts)
 	if err != nil {
 		return State{}, err
 	}
@@ -279,14 +320,25 @@ func (m *RuntimeManager) Connect(ctx context.Context, name string) (State, error
 // reservation, while this method performs the authenticated bidirectional PTY
 // upgrade in one operation.
 func (m *RuntimeManager) ConnectStream(ctx context.Context, name string, local io.ReadWriteCloser, cols, rows uint32) (State, error) {
-	s, err := m.Start(ctx, name)
+	return m.ConnectStreamWithOptions(ctx, name, StartOptions{}, local, cols, rows)
+}
+
+func (m *RuntimeManager) ConnectStreamWithOptions(ctx context.Context, name string, opts StartOptions, local io.ReadWriteCloser, cols, rows uint32) (State, error) {
+	s, err := m.StartWithOptions(ctx, name, opts)
 	if err != nil {
 		return State{}, err
 	}
 	if err = m.AttachStream(ctx, s.ID, local, cols, rows); err != nil {
 		return State{}, err
 	}
-	return m.AttachState(ctx, s.ID)
+	finalState, err := m.AttachState(ctx, s.ID)
+	if err != nil {
+		// A clean remote shell exit stops and cleans up the worker automatically.
+		s.Attached = false
+		s.Status = StatusStopped
+		return s, nil
+	}
+	return finalState, nil
 }
 
 // ConnectWithStream is the explicit stream variant of Connect.
@@ -307,9 +359,21 @@ func (m *RuntimeManager) AttachStreamState(ctx context.Context, id string, local
 func (m *RuntimeManager) AttachWithStream(ctx context.Context, id string, local io.ReadWriteCloser, cols, rows uint32) (State, error) {
 	return m.AttachStreamState(ctx, id, local, cols, rows)
 }
-func (m *RuntimeManager) List(ctx context.Context) ([]State, error) {
+func (m *RuntimeManager) ActiveSessions(ctx context.Context, profileFilter string) ([]State, error) {
 	if err := m.ensureRuntime(); err != nil {
 		return nil, err
+	}
+	canonicalFilter := ""
+	if strings.TrimSpace(profileFilter) != "" {
+		if m.Config != nil {
+			resolved, err := m.Config.ResolveName(profileFilter)
+			if err != nil {
+				return nil, err
+			}
+			canonicalFilter = resolved
+		} else {
+			canonicalFilter = NormalizeName(profileFilter)
+		}
 	}
 	paths, _ := filepath.Glob(filepath.Join(m.Runtime, "*.json"))
 	out := []State{}
@@ -326,25 +390,45 @@ func (m *RuntimeManager) List(ctx context.Context) ([]State, error) {
 			continue
 		}
 		if live, e := m.ping(ctx, s); e == nil {
-			out = append(out, live)
+			if canonicalFilter == "" || live.Profile == canonicalFilter {
+				out = append(out, live)
+			}
 		} else if processAliveRuntime(s.PID) {
 			s.Health = "unavailable"
-			out = append(out, s.State)
+			if canonicalFilter == "" || s.Profile == canonicalFilter {
+				out = append(out, s.State)
+			}
 			final = e
 		} else if m.ownsState(s) {
 			m.cleanup(s)
 		}
 	}
-	for _, name := range m.Config.Names() {
-		found := false
-		for _, s := range out {
-			if s.Profile == name {
-				found = true
-				break
-			}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].StartedAt.Equal(out[j].StartedAt) {
+			return out[i].StartedAt.Before(out[j].StartedAt)
 		}
-		if !found {
-			out = append(out, State{Profile: name, Status: StatusStopped})
+		return out[i].ID < out[j].ID
+	})
+	return out, final
+}
+
+func (m *RuntimeManager) List(ctx context.Context) ([]State, error) {
+	out, final := m.ActiveSessions(ctx, "")
+	if out == nil {
+		return nil, final
+	}
+	if m.Config != nil {
+		for _, name := range m.Config.Names() {
+			found := false
+			for _, s := range out {
+				if s.Profile == name {
+					found = true
+					break
+				}
+			}
+			if !found {
+				out = append(out, State{Profile: name, Status: StatusStopped})
+			}
 		}
 	}
 	return out, final
@@ -430,50 +514,104 @@ func (m *RuntimeManager) Exec(ctx context.Context, id, command string) (ExecResu
 // ExecArgs preserves command-line argument boundaries while producing the
 // single command string required by the SSH exec channel.
 func (m *RuntimeManager) ExecArgs(ctx context.Context, id string, args []string) (ExecResult, error) {
+	command, err := quoteExecArgs(args)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	return m.execCommand(ctx, id, command)
+}
+
+func (m *RuntimeManager) ExecProfileArgs(ctx context.Context, profileRef string, args []string) (ExecResult, error) {
+	command, err := quoteExecArgs(args)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	canonical := NormalizeName(profileRef)
+	if m.Config != nil {
+		resolved, err := m.Config.ResolveName(profileRef)
+		if err != nil {
+			return ExecResult{}, err
+		}
+		canonical = resolved
+	}
+	state, err := m.pickProfileSession(ctx, canonical)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	return m.execOnState(ctx, state, command)
+}
+
+func (m *RuntimeManager) ExecSessionArgs(ctx context.Context, sessionRef string, args []string) (ExecResult, error) {
+	command, err := quoteExecArgs(args)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	state, err := m.lookupSession(sessionRef)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	return m.execOnState(ctx, state, command)
+}
+
+func quoteExecArgs(args []string) (string, error) {
 	if len(args) == 0 {
-		return ExecResult{}, sshError(CodeConfigInvalid, "command is required", 2, nil)
+		return "", sshError(CodeConfigInvalid, "command is required", 2, nil)
 	}
 	quoted := make([]string, len(args))
 	for i, arg := range args {
 		if strings.ContainsAny(arg, "\x00\r\n") {
-			return ExecResult{}, sshError(CodeConfigInvalid, "command arguments cannot contain NUL, CR, or LF", 2, nil)
+			return "", sshError(CodeConfigInvalid, "command arguments cannot contain NUL, CR, or LF", 2, nil)
 		}
 		quoted[i] = "'" + strings.ReplaceAll(arg, "'", "'\\''") + "'"
 	}
-	return m.execCommand(ctx, id, strings.Join(quoted, " "))
+	return strings.Join(quoted, " "), nil
 }
 
 func (m *RuntimeManager) execCommand(ctx context.Context, id, command string) (ExecResult, error) {
+	state, err := m.lookupSession(id)
+	if err != nil {
+		var typed *Error
+		if errors.As(err, &typed) && typed.Code == CodeSessionAmbiguous {
+			return ExecResult{}, err
+		}
+		canonical := NormalizeName(id)
+		if m.Config != nil {
+			if resolved, rerr := m.Config.ResolveName(id); rerr == nil {
+				canonical = resolved
+			}
+		}
+		picked, perr := m.pickProfileSession(ctx, canonical)
+		if perr != nil {
+			return ExecResult{}, err
+		}
+		state = picked
+	}
+	return m.execOnState(ctx, state, command)
+}
+
+func (m *RuntimeManager) execOnState(ctx context.Context, state workerDiskState, command string) (ExecResult, error) {
 	logger := logging.FromContext(ctx)
 	if logger != nil {
 		logger = logger.WithComponent("ssh-runtime")
-		logger.Event(ctx, "info", "exec.started", "SSH command started", "started", map[string]any{"session_id": id})
+		logger.Event(ctx, "info", "exec.started", "SSH command started", "started", map[string]any{"session_id": state.ID})
 	}
 	started := time.Now()
-	state, err := m.lookup(id)
-	if err != nil {
-		if found, ok := m.find(id); ok {
-			state = found
-		} else {
-			return ExecResult{}, err
-		}
-	}
 	raw, err := m.callWithToken(ctx, state, IPCRequest{Method: "exec", Command: command, Timeout: time.Until(deadlineOr(ctx, time.Now().Add(120*time.Second))).Nanoseconds()})
 	if err != nil {
 		if logger != nil {
-			logger.Event(ctx, "error", "exec.failed", "SSH command failed", "failed", map[string]any{"session_id": id, "duration_ms": time.Since(started).Milliseconds(), "error": logging.ErrorDetails(err)})
+			logger.Event(ctx, "error", "exec.failed", "SSH command failed", "failed", map[string]any{"session_id": state.ID, "duration_ms": time.Since(started).Milliseconds(), "error": logging.ErrorDetails(err)})
 		}
 		return ExecResult{}, err
 	}
 	var out ExecResult
 	if err = json.Unmarshal(raw, &out); err != nil {
 		if logger != nil {
-			logger.Event(ctx, "error", "exec.failed", "SSH command returned an invalid response", "failed", map[string]any{"session_id": id, "duration_ms": time.Since(started).Milliseconds(), "error": logging.ErrorDetails(err)})
+			logger.Event(ctx, "error", "exec.failed", "SSH command returned an invalid response", "failed", map[string]any{"session_id": state.ID, "duration_ms": time.Since(started).Milliseconds(), "error": logging.ErrorDetails(err)})
 		}
 		return ExecResult{}, sshError(CodeWorkerUnavailable, "invalid exec response", 3, err)
 	}
 	if logger != nil {
-		logger.Event(ctx, "info", "exec.finished", "SSH command finished", "success", map[string]any{"session_id": id, "duration_ms": time.Since(started).Milliseconds(), "exit_code": out.ExitCode})
+		logger.Event(ctx, "info", "exec.finished", "SSH command finished", "success", map[string]any{"session_id": state.ID, "duration_ms": time.Since(started).Milliseconds(), "exit_code": out.ExitCode})
 	}
 	return out, nil
 }
@@ -483,46 +621,83 @@ func (m *RuntimeManager) Stop(ctx context.Context, id string) error {
 func (m *RuntimeManager) Kill(ctx context.Context, id string) error {
 	return m.end(ctx, id, "kill", true)
 }
+func (m *RuntimeManager) StopByProfile(ctx context.Context, profileRef string) ([]State, error) {
+	return m.endByProfile(ctx, profileRef, "stop", false)
+}
+func (m *RuntimeManager) KillByProfile(ctx context.Context, profileRef string) ([]State, error) {
+	return m.endByProfile(ctx, profileRef, "kill", true)
+}
+func (m *RuntimeManager) endByProfile(ctx context.Context, profileRef, method string, force bool) ([]State, error) {
+	canonical := NormalizeName(profileRef)
+	if m.Config != nil {
+		resolved, err := m.Config.ResolveName(profileRef)
+		if err != nil {
+			return nil, err
+		}
+		canonical = resolved
+	}
+	matches := m.findAllByProfile(canonical)
+	stopped := make([]State, 0, len(matches))
+	var firstErr error
+	for _, s := range matches {
+		if s.PID > 0 && !processAliveRuntime(s.PID) && m.ownsState(s) {
+			m.cleanup(s)
+			continue
+		}
+		if err := m.endState(ctx, s, method, force); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		st := s.State
+		st.Status = StatusStopped
+		st.Attached = false
+		stopped = append(stopped, st)
+	}
+	return stopped, firstErr
+}
 func (m *RuntimeManager) Restart(ctx context.Context, id string, force bool) (State, error) {
-	s, err := m.lookup(id)
+	s, err := m.lookupSession(id)
 	if err != nil {
 		return State{}, err
 	}
 	if !force {
-		if _, err := m.control(ctx, id, "drain", ""); err != nil {
+		if _, err := m.control(ctx, s.ID, "drain", ""); err != nil {
+			return State{}, err
+		}
+		if err := m.endState(ctx, s, "stop", false); err != nil {
 			return State{}, err
 		}
 	} else {
-		_ = m.end(ctx, id, "kill", true)
+		_ = m.endState(ctx, s, "kill", true)
 	}
-	if !force {
-		if err := m.end(ctx, id, "stop", false); err != nil {
-			return State{}, err
-		}
-	}
-	return m.Start(ctx, s.Profile)
+	return m.StartWithOptions(ctx, s.Profile, StartOptions{Name: s.Name})
 }
 func (m *RuntimeManager) end(ctx context.Context, id, method string, force bool) error {
-	logger := logging.FromContext(ctx)
-	if logger != nil {
-		logger = logger.WithComponent("ssh-runtime")
-		logger.Event(ctx, "info", "session."+method, "SSH session shutdown is starting", "started", map[string]any{"session_id": id})
-	}
-	s, err := m.lookup(id)
+	s, err := m.lookupSession(id)
 	if err != nil {
 		return err
 	}
+	return m.endState(ctx, s, method, force)
+}
+func (m *RuntimeManager) endState(ctx context.Context, s workerDiskState, method string, force bool) error {
+	logger := logging.FromContext(ctx)
+	if logger != nil {
+		logger = logger.WithComponent("ssh-runtime")
+		logger.Event(ctx, "info", "session."+method, "SSH session shutdown is starting", "started", map[string]any{"session_id": s.ID})
+	}
 	endCtx, cancelEnd := m.callContext(ctx, m.DrainTimeout)
 	defer cancelEnd()
-	_, err = m.callWithTimeout(endCtx, id, IPCRequest{Method: method}, m.DrainTimeout)
-	if err != nil && force {
+	_, err := m.callWithTokenTimeout(endCtx, s, IPCRequest{Method: method}, m.DrainTimeout)
+	if err != nil && force && s.PID > 0 {
 		_ = killRuntime(s.PID)
 	}
 	if err != nil && !force {
 		return err
 	}
 	deadline := m.now().Add(m.DrainTimeout)
-	for processAliveRuntime(s.PID) && m.now().Before(deadline) {
+	for s.PID > 0 && processAliveRuntime(s.PID) && m.now().Before(deadline) {
 		timer := time.NewTimer(25 * time.Millisecond)
 		select {
 		case <-ctx.Done():
@@ -531,12 +706,12 @@ func (m *RuntimeManager) end(ctx context.Context, id, method string, force bool)
 		case <-timer.C:
 		}
 	}
-	if processAliveRuntime(s.PID) {
+	if s.PID > 0 && processAliveRuntime(s.PID) {
 		return sshError(CodeWorkerUnavailable, "worker cleanup was not confirmed", 3, nil)
 	}
 	m.cleanup(s)
 	if logger != nil {
-		logger.Event(ctx, "info", "session."+method, "SSH session shutdown finished", "success", map[string]any{"session_id": id})
+		logger.Event(ctx, "info", "session."+method, "SSH session shutdown finished", "success", map[string]any{"session_id": s.ID})
 	}
 	return nil
 }
@@ -564,39 +739,136 @@ func (m *RuntimeManager) control(ctx context.Context, id, method, arg string) (S
 	}
 	return s, nil
 }
+func (m *RuntimeManager) scanDiskStates() []workerDiskState {
+	paths, _ := filepath.Glob(filepath.Join(m.Runtime, "*.json"))
+	out := make([]workerDiskState, 0, len(paths))
+	for _, path := range paths {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var s workerDiskState
+		if json.Unmarshal(b, &s) == nil && s.ID != "" && s.Endpoint != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (m *RuntimeManager) ResolveSession(ref string) (State, error) {
+	s, err := m.lookupSession(ref)
+	if err != nil {
+		return State{}, err
+	}
+	return s.State, nil
+}
+
 func (m *RuntimeManager) lookup(id string) (workerDiskState, error) {
-	if id == "" {
+	return m.lookupSession(id)
+}
+
+func (m *RuntimeManager) lookupSession(ref string) (workerDiskState, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
 		return workerDiskState{}, sshError(CodeWorkerUnavailable, "invalid session id", 3, nil)
 	}
-	if strings.ContainsAny(id, "/\\") {
-		if state, ok := m.find(id); ok {
-			return state, nil
+	if !strings.ContainsAny(ref, "/\\") {
+		if b, err := os.ReadFile(m.statePath(ref)); err == nil {
+			var s workerDiskState
+			if json.Unmarshal(b, &s) != nil || s.ID == "" {
+				return workerDiskState{}, sshError(CodeWorkerUnavailable, "corrupt worker metadata", 3, nil)
+			}
+			return s, nil
 		}
+	}
+	states := m.scanDiskStates()
+	var byName []workerDiskState
+	var byPrefix []workerDiskState
+	for _, s := range states {
+		if s.Status == StatusStopped {
+			continue
+		}
+		if s.ID == ref {
+			return s, nil
+		}
+		if s.Name != "" && s.Name == ref {
+			byName = append(byName, s)
+		}
+		if strings.HasPrefix(s.ID, ref) {
+			byPrefix = append(byPrefix, s)
+		}
+	}
+	if len(byName) == 1 {
+		return byName[0], nil
+	}
+	if len(byName) > 1 {
+		return workerDiskState{}, ambiguousSessionError(ref, diskStatesToStates(byName))
+	}
+	if len(byPrefix) == 1 {
+		return byPrefix[0], nil
+	}
+	if len(byPrefix) > 1 {
+		return workerDiskState{}, ambiguousSessionError(ref, diskStatesToStates(byPrefix))
+	}
+	return workerDiskState{}, sshError(CodeWorkerUnavailable, "worker is unavailable", 3, nil)
+}
+
+func diskStatesToStates(in []workerDiskState) []State {
+	out := make([]State, 0, len(in))
+	for _, s := range in {
+		out = append(out, s.State)
+	}
+	return out
+}
+
+func (m *RuntimeManager) findAllByProfile(profile string) []workerDiskState {
+	var out []workerDiskState
+	for _, s := range m.scanDiskStates() {
+		if s.Profile == profile && s.Status != StatusStopped {
+			out = append(out, s)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].LastUsedAt.Equal(out[j].LastUsedAt) {
+			return out[i].LastUsedAt.After(out[j].LastUsedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func (m *RuntimeManager) pickProfileSession(ctx context.Context, profile string) (workerDiskState, error) {
+	matches := m.findAllByProfile(profile)
+	if len(matches) == 0 {
 		return workerDiskState{}, sshError(CodeWorkerUnavailable, "worker is unavailable", 3, nil)
 	}
-	b, err := os.ReadFile(m.statePath(id))
-	if err != nil {
-		if state, ok := m.find(id); ok {
-			return state, nil
+	var fallback *workerDiskState
+	for i := range matches {
+		candidate := matches[i]
+		if candidate.Status == StatusLost || candidate.Status == StatusDraining {
+			if fallback == nil {
+				c := candidate
+				fallback = &c
+			}
+			continue
 		}
-		return workerDiskState{}, sshError(CodeWorkerUnavailable, "worker is unavailable", 3, err)
-	}
-	var s workerDiskState
-	if json.Unmarshal(b, &s) != nil {
-		return workerDiskState{}, sshError(CodeWorkerUnavailable, "corrupt worker metadata", 3, nil)
-	}
-	return s, nil
-}
-func (m *RuntimeManager) find(profile string) (workerDiskState, bool) {
-	paths, _ := filepath.Glob(filepath.Join(m.Runtime, "*.json"))
-	for _, path := range paths {
-		b, _ := os.ReadFile(path)
-		var s workerDiskState
-		if json.Unmarshal(b, &s) == nil && s.Profile == profile && s.Status != StatusStopped {
-			return s, true
+		if candidate.PID > 0 {
+			if _, err := m.ping(ctx, candidate); err == nil {
+				return candidate, nil
+			} else if !processAliveRuntime(candidate.PID) && m.ownsState(candidate) {
+				m.cleanup(candidate)
+				continue
+			}
+		}
+		if fallback == nil {
+			c := candidate
+			fallback = &c
 		}
 	}
-	return workerDiskState{}, false
+	if fallback != nil {
+		return *fallback, nil
+	}
+	return workerDiskState{}, sshError(CodeWorkerUnavailable, "worker is unavailable", 3, nil)
 }
 func (m *RuntimeManager) ping(ctx context.Context, s workerDiskState) (State, error) {
 	raw, err := m.callWithToken(ctx, s, IPCRequest{Method: "ping"})
@@ -773,7 +1045,7 @@ func RunWorker(ctx context.Context, r io.Reader) error {
 	defer listener.Close()
 	_ = os.Chmod(boot.Endpoint, 0600)
 	now := time.Now()
-	runtime := &workerRuntime{State: workerDiskState{State: State{ID: boot.ID, Profile: boot.Name, PID: os.Getpid(), Status: StatusReady, StartedAt: now, LastUsedAt: now, Forwardings: append([]Forwarding(nil), boot.Profile.Forwardings...)}, Endpoint: boot.Endpoint}, Token: boot.Token, Conn: conn, Runtime: boot.Runtime, LastUsed: now, Listener: listener, Idle: boot.Profile.IdleTimeout, Clock: time.Now}
+	runtime := &workerRuntime{State: workerDiskState{State: State{ID: boot.ID, Name: boot.SessionName, Profile: boot.Name, PID: os.Getpid(), Status: StatusReady, StartedAt: now, LastUsedAt: now, Forwardings: append([]Forwarding(nil), boot.Profile.Forwardings...)}, Endpoint: boot.Endpoint}, Token: boot.Token, Conn: conn, Runtime: boot.Runtime, LastUsed: now, Listener: listener, Idle: boot.Profile.IdleTimeout, Clock: time.Now}
 	digest := sha256.Sum256([]byte(boot.Token))
 	runtime.State.TokenDigest = hex.EncodeToString(digest[:])
 	if fc, ok := conn.(ForwardingConnection); ok {
@@ -1099,6 +1371,37 @@ func (w *workerRuntime) startShellWaiter(shell Shell) {
 		attached := w.AttachConn
 		w.AttachConn = nil
 		w.State.Attached = false
+		if err == nil {
+			if w.Active == 0 && len(w.Forwarders) == 0 {
+				w.Draining = true
+				w.stopping.Store(true)
+				w.State.Status = StatusStopped
+				w.State.ExpiresAt = nil
+				conn := w.Conn
+				listener := w.Listener
+				w.Mu.Unlock()
+				if attached != nil {
+					_ = attached.Close()
+				}
+				if conn != nil {
+					_ = conn.Close()
+				}
+				if listener != nil {
+					_ = listener.Close()
+				}
+				return
+			}
+			w.State.Status = StatusDetached
+			w.LastUsed = w.now()
+			w.State.LastUsedAt = w.LastUsed
+			w.expireAt()
+			_ = w.save()
+			w.Mu.Unlock()
+			if attached != nil {
+				_ = attached.Close()
+			}
+			return
+		}
 		w.State.Status = StatusLost
 		w.State.LastError = string(CodeSessionLost)
 		w.State.ExpiresAt = nil
@@ -1106,7 +1409,6 @@ func (w *workerRuntime) startShellWaiter(shell Shell) {
 		if attached != nil {
 			_ = attached.Close()
 		}
-		_ = err
 	}()
 }
 

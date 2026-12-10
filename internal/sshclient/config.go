@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,9 +20,16 @@ const (
 )
 
 type Config struct {
+	NextID      int                `toml:"next_id,omitempty"`
 	Groups      map[string]Group   `toml:"-"`
 	Connections map[string]Profile `toml:"-"`
 	Path        string             `toml:"-"`
+}
+
+type ProfileEntry struct {
+	ID      int     `json:"id"`
+	Name    string  `json:"name"`
+	Profile Profile `json:"profile"`
 }
 
 type Group struct {
@@ -29,6 +37,7 @@ type Group struct {
 }
 
 type Profile struct {
+	ID               int           `toml:"id,omitempty" json:"id,omitempty"`
 	Host             string        `toml:"host" json:"host"`
 	Port             int           `toml:"port" json:"port"`
 	User             string        `toml:"user" json:"user"`
@@ -150,6 +159,13 @@ func decodeTOML(data []byte, c *Config) error {
 	if _, err := toml.Decode(string(data), &doc); err != nil {
 		return err
 	}
+	if v, ok := doc["next_id"]; ok {
+		if n, ok := number(v); ok && n > 0 {
+			c.NextID = n
+		} else {
+			return sshError(CodeConfigInvalid, "next_id must be a positive integer", 2, nil)
+		}
+	}
 	if groups, ok := doc["groups"]; ok {
 		decodeGroups(groups, c)
 	}
@@ -158,6 +174,9 @@ func decodeTOML(data []byte, c *Config) error {
 	}
 	for name, p := range c.Connections {
 		p = p.withDefaults()
+		if p.ID < 0 {
+			return sshError(CodeConfigInvalid, "profile id must be positive", 2, nil)
+		}
 		if err := p.validate(name); err != nil {
 			return err
 		}
@@ -165,6 +184,9 @@ func decodeTOML(data []byte, c *Config) error {
 		if NormalizeName(name) != name {
 			delete(c.Connections, name)
 		}
+	}
+	if err := c.ensureIDs(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -218,6 +240,9 @@ func decodeConnections(value any, c *Config) {
 }
 func profileFromMap(row map[string]any) Profile {
 	p := Profile{}
+	if v, ok := number(row["id"]); ok {
+		p.ID = v
+	}
 	if v, ok := row["host"].(string); ok {
 		p.Host = v
 	}
@@ -307,6 +332,9 @@ func duration(v any) (time.Duration, bool) {
 }
 
 func (c *Config) Validate() error {
+	if err := c.ensureIDs(); err != nil {
+		return err
+	}
 	for name, p := range c.Connections {
 		if err := p.withDefaults().validate(NormalizeName(name)); err != nil {
 			return err
@@ -342,7 +370,11 @@ func (c *Config) Save() error {
 	return os.Rename(name, c.Path)
 }
 func encodeTOML(c *Config) []byte {
+	_ = c.ensureIDs()
 	var b bytes.Buffer
+	if c.NextID > 0 {
+		fmt.Fprintf(&b, "next_id = %d\n\n", c.NextID)
+	}
 	for _, name := range c.GroupsList() {
 		fmt.Fprintf(&b, "[[groups]]\nname = %q\n", name)
 		if members := c.Groups[name].Connections; len(members) > 0 {
@@ -350,10 +382,11 @@ func encodeTOML(c *Config) []byte {
 		}
 		b.WriteString("\n")
 	}
-	for _, name := range c.Names() {
-		p := c.Connections[name]
+	for _, entry := range c.Entries() {
+		name := entry.Name
+		p := entry.Profile
 		parts := strings.SplitN(name, "/", 2)
-		fmt.Fprintf(&b, "[[connections]]\ngroup = %q\nname = %q\nhost = %q\nport = %d\nuser = %q\n", parts[0], parts[1], p.Host, p.Port, p.User)
+		fmt.Fprintf(&b, "[[connections]]\nid = %d\ngroup = %q\nname = %q\nhost = %q\nport = %d\nuser = %q\n", p.ID, parts[0], parts[1], p.Host, p.Port, p.User)
 		if p.Auth != "" {
 			fmt.Fprintf(&b, "auth = %q\n", p.Auth)
 		}
@@ -416,22 +449,132 @@ func (c *Config) GroupsList() []string {
 	sort.Strings(out)
 	return out
 }
-func (c *Config) Profile(name string) (Profile, error) {
-	name = NormalizeName(name)
-	p, ok := c.Connections[name]
-	if !ok {
-		return Profile{}, sshError(CodeProfileNotFound, "SSH profile not found: "+name, 2, nil)
+func (c *Config) ensureIDs() error {
+	if c == nil {
+		return nil
 	}
-	return p.withDefaults(), nil
+	seen := map[int]string{}
+	maxID := 0
+	for _, name := range c.Names() {
+		p := c.Connections[name]
+		if p.ID < 0 {
+			return sshError(CodeConfigInvalid, "profile id must be positive", 2, nil)
+		}
+		if p.ID > 0 {
+			if prev, dup := seen[p.ID]; dup {
+				return sshError(CodeConfigConflict, fmt.Sprintf("duplicate SSH profile id %d (%s and %s)", p.ID, prev, name), 2, nil)
+			}
+			seen[p.ID] = name
+			if p.ID > maxID {
+				maxID = p.ID
+			}
+		}
+	}
+	next := c.NextID
+	if next <= maxID {
+		next = maxID + 1
+	}
+	if next < 1 {
+		next = 1
+	}
+	for _, name := range c.Names() {
+		p := c.Connections[name]
+		if p.ID == 0 {
+			p.ID = next
+			next++
+			c.Connections[name] = p
+		}
+	}
+	c.NextID = next
+	return nil
 }
+
+func (c *Config) Entries() []ProfileEntry {
+	if c == nil {
+		return nil
+	}
+	_ = c.ensureIDs()
+	out := make([]ProfileEntry, 0, len(c.Connections))
+	for _, name := range c.Names() {
+		p := c.Connections[name].withDefaults()
+		out = append(out, ProfileEntry{ID: p.ID, Name: name, Profile: p})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ID != out[j].ID {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+func (c *Config) ResolveName(ref string) (string, error) {
+	if c == nil {
+		return "", sshError(CodeProfileNotFound, "SSH profile not found: "+ref, 2, nil)
+	}
+	_ = c.ensureIDs()
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" {
+		return "", sshError(CodeProfileNotFound, "SSH profile not found: "+ref, 2, nil)
+	}
+	if id, err := strconv.Atoi(trimmed); err == nil && id > 0 && strconv.Itoa(id) == trimmed {
+		for _, name := range c.Names() {
+			if c.Connections[name].ID == id {
+				return name, nil
+			}
+		}
+		return "", sshError(CodeProfileNotFound, "SSH profile not found: "+trimmed, 2, nil)
+	}
+	name := NormalizeName(trimmed)
+	if _, ok := c.Connections[name]; !ok {
+		return "", sshError(CodeProfileNotFound, "SSH profile not found: "+name, 2, nil)
+	}
+	return name, nil
+}
+
+func (c *Config) ResolveProfile(ref string) (string, Profile, error) {
+	name, err := c.ResolveName(ref)
+	if err != nil {
+		return "", Profile{}, err
+	}
+	return name, c.Connections[name].withDefaults(), nil
+}
+
+func (c *Config) Profile(name string) (Profile, error) {
+	_, p, err := c.ResolveProfile(name)
+	return p, err
+}
+
 func (c *Config) Add(name string, p Profile) error {
 	name = NormalizeName(name)
 	p = p.withDefaults()
 	if err := p.validate(name); err != nil {
 		return err
 	}
+	if c.Connections == nil {
+		c.Connections = map[string]Profile{}
+	}
+	if c.Groups == nil {
+		c.Groups = map[string]Group{}
+	}
+	if err := c.ensureIDs(); err != nil {
+		return err
+	}
 	if _, ok := c.Connections[name]; ok {
 		return sshError(CodeConfigConflict, "SSH profile already exists: "+name, 2, nil)
+	}
+	if p.ID <= 0 {
+		p.ID = c.NextID
+		c.NextID++
+	} else {
+		for existingName, existing := range c.Connections {
+			if existing.ID == p.ID {
+				return sshError(CodeConfigConflict, fmt.Sprintf("SSH profile id %d already used by %s", p.ID, existingName), 2, nil)
+			}
+		}
+		if p.ID >= c.NextID {
+			c.NextID = p.ID + 1
+		}
 	}
 	c.Connections[name] = p
 	group := strings.Split(name, "/")[0]
@@ -441,10 +584,11 @@ func (c *Config) Add(name string, p Profile) error {
 	c.Groups[group] = Group{Connections: append(c.Groups[group].Connections, name)}
 	return nil
 }
-func (c *Config) Remove(name string) error {
-	name = NormalizeName(name)
-	if _, ok := c.Connections[name]; !ok {
-		return sshError(CodeProfileNotFound, "SSH profile not found: "+name, 2, nil)
+
+func (c *Config) Remove(ref string) error {
+	name, err := c.ResolveName(ref)
+	if err != nil {
+		return err
 	}
 	delete(c.Connections, name)
 	group := strings.Split(name, "/")[0]

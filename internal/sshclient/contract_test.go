@@ -65,8 +65,8 @@ func sshSpecScenarios() []contractScenario {
 	addSimple("SSH-028", "PrivateWorkerRuntime", "a worker starts", "inspect runtime, state, and endpoint", "use private permissions and metadata-only state without secrets or displayable IPC token")
 	addSimple("SSH-029", "RandomSessionID", "same profile is stopped and started again", "query both lifetimes", "produce different random IDs and never let the old ID select the new session")
 	addSimple("SSH-030", "StartStateTransitions", "profile, credentials, host key, and fixture are valid", "start production/api", "observe starting, connecting, ready and complete status metadata without local attach")
-	addSimple("SSH-031", "StartReusesReadySession", "production/api already has a ready session", "start it again", "reuse the same ID without worker, connection, or authorization duplication")
-	addSimple("SSH-032", "SingleActiveSession", "profile already has ready or attached session", "request another default session", "reuse or report conflict; only an explicit future multi-session option may create another ID")
+	addSimple("SSH-031", "StartReuseOptionReusesReadySession", "production/api already has a ready session", "start it again with reuse enabled", "reuse the same ID without worker, connection, or authorization duplication")
+	addSimple("SSH-032", "ParallelSessionsPerProfile", "profile already has a ready or attached session", "start or connect another default session", "create an independent session with a distinct ID without SESSION_ATTACHED conflict")
 	addSimple("SSH-033", "BootstrapAvoidsArgv", "resolved config contains auth references and env substitutions", "start __ssh_worker", "send bootstrap over private inherited pipe rather than argv and let worker obtain auth from broker")
 	addSimple("SSH-034", "IPCFramingAndConcurrency", "attach, status, exec, and stop arrive fragmented, coalesced, and concurrently", "process valid and invalid IPC frames", "pair requests by random IDs, isolate byte stream, and reject invalid version, token, method, and oversized frames")
 	addSimple("SSH-035", "UnauthorizedIPC", "endpoint path is known but token is wrong", "send ping, attach, and stop", "return no business data and change no state while legal calls continue")
@@ -130,12 +130,13 @@ func sshSpecScenarios() []contractScenario {
 		{"SessionBusy", "SESSION_BUSY"},
 		{"ExecOutcomeUnknown", "EXEC_OUTCOME_UNKNOWN"},
 		{"WorkerUnavailable", "WORKER_UNAVAILABLE"},
+		{"SessionAmbiguous", "SESSION_AMBIGUOUS"},
 	} {
 		add("SSH-075-"+fmt.Sprintf("%02d", i+1), "ErrorCode"+mapping.name, "the input or state described by the SSH-075 table row", "run the operation", "return the stable machine code in human and JSON diagnostics with the existing exit code", mapping.code)
 	}
 
 	for i, command := range []string{
-		"list", "start", "connect", "attach", "detach", "exec", "stop", "restart", "kill", "add", "update", "remove",
+		"list", "ps", "start", "connect", "attach", "detach", "exec", "stop", "restart", "kill", "add", "update", "remove",
 		"group-list", "group-add", "auth-status", "auth-unlock", "auth-lock", "auth-clear", "invalid-args", "exec-raw-args",
 	} {
 		addSimple("SSH-078-"+fmt.Sprintf("%02d", i+1), "Command"+command, "the SSH command entry and its grouped profile argument", "invoke the command", "use the shared config and worker lifecycle, preserve invalid-command behavior, and pass exec arguments without shell reparse")

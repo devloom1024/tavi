@@ -11,13 +11,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
 	"tavi/internal/sshclient"
 )
 
 func TestSSH078CommandSurfaceAndJSONFlag(t *testing.T) {
 	root := newSSHCommand()
 	for _, path := range [][]string{
-		{"list"}, {"start"}, {"connect"}, {"attach"}, {"detach"}, {"exec"}, {"stop"}, {"restart"}, {"kill"},
+		{"list"}, {"ps"}, {"start"}, {"connect"}, {"attach"}, {"detach"}, {"exec"}, {"stop"}, {"restart"}, {"kill"},
 		{"add"}, {"update"}, {"remove"}, {"group", "list"}, {"group", "add"},
 		{"auth", "status"}, {"auth", "unlock"}, {"auth", "lock"}, {"auth", "clear"},
 	} {
@@ -27,6 +28,9 @@ func TestSSH078CommandSurfaceAndJSONFlag(t *testing.T) {
 	}
 	if root.Flag("json") == nil || root.Flag("config") == nil {
 		t.Fatal("SSH root did not expose --json and --config")
+	}
+	if groupAdd, _, err := root.Find([]string{"group", "add"}); err != nil || groupAdd.Flags().Lookup("name") != nil {
+		t.Fatalf("group add should not expose unused --name flag: err=%v", err)
 	}
 	execCmd, _, err := root.Find([]string{"exec"})
 	if err != nil || !execCmd.DisableFlagParsing {
@@ -186,5 +190,239 @@ func TestSSHRemoveRejectsActiveSession(t *testing.T) {
 	}
 	if _, err := sshclient.LoadConfig(configPath, t.TempDir()); err != nil {
 		t.Fatalf("active profile config became unreadable: %v", err)
+	}
+}
+
+func TestSSHListAndPSTableAndProfileIDCLI(t *testing.T) {
+	runtimeDir, err := os.MkdirTemp("/tmp", "tavi-cmd-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(runtimeDir)
+	t.Setenv("TAVI_SSH_RUNTIME_DIR", runtimeDir)
+	configPath := filepath.Join(runtimeDir, "config.toml")
+
+	run := func(args ...string) (string, error) {
+		root := newSSHCommand()
+		var out bytes.Buffer
+		root.SetOut(&out)
+		root.SetErr(&out)
+		if err := root.PersistentFlags().Set("config", configPath); err != nil {
+			return "", err
+		}
+		root.SetArgs(args)
+		err := root.Execute()
+		return out.String(), err
+	}
+
+	if out, err := run("add", "prod/api", "--host", "10.0.0.8", "--user", "deploy", "--auth", "agent", "--notes", "core"); err != nil || !strings.Contains(out, "id: 1") {
+		t.Fatalf("add prod/api failed: out=%q err=%v", out, err)
+	}
+	if out, err := run("add", "prod/db", "--host", "10.0.0.9", "--user", "ops", "--auth", "key"); err != nil || !strings.Contains(out, "id: 2") {
+		t.Fatalf("add prod/db failed: out=%q err=%v", out, err)
+	}
+	if _, err := run("update", "2", "--port", "2222"); err != nil {
+		t.Fatalf("update by profile ID 2 failed: %v", err)
+	}
+
+	// Start a mock worker listener answering ping for one active session on prod/api.
+	endpoint := filepath.Join(runtimeDir, "3f8a1c2d0001.sock")
+	listener, err := net.Listen("unix", endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	sessState := sshclient.State{
+		ID:        "3f8a1c2d0001",
+		Name:      "logs",
+		Profile:   "prod/api",
+		PID:       os.Getpid(),
+		Status:    sshclient.StatusAttached,
+		Attached:  true,
+		StartedAt: time.Now().Add(-5 * time.Minute),
+	}
+	diskBytes, _ := json.Marshal(map[string]any{
+		"id": sessState.ID, "name": sessState.Name, "profile": sessState.Profile,
+		"pid": sessState.PID, "status": sessState.Status, "attached": true,
+		"startedAt": sessState.StartedAt, "endpoint": endpoint,
+	})
+	_ = os.WriteFile(filepath.Join(runtimeDir, sessState.ID+".json"), diskBytes, 0600)
+	_ = os.WriteFile(filepath.Join(runtimeDir, sessState.ID+".token"), []byte("tok"), 0600)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				var req sshclient.IPCRequest
+				if sshclient.ReadFrame(c, &req) != nil {
+					return
+				}
+				payload, _ := json.Marshal(sessState)
+				_ = sshclient.WriteFrame(c, sshclient.IPCResponse{Version: 1, ID: req.ID, Data: payload})
+			}(conn)
+		}
+	}()
+
+	listOut, err := run("list")
+	if err != nil {
+		t.Fatalf("ssh list failed: %v (out=%s)", err, listOut)
+	}
+	for _, want := range []string{"ID", "PROFILE", "TARGET", "SESSIONS", "prod/api", "deploy@10.0.0.8:22", "1 active", "ops@10.0.0.9:2222", "core"} {
+		if !strings.Contains(listOut, want) {
+			t.Errorf("ssh list table missing %q:\n%s", want, listOut)
+		}
+	}
+
+	psOut, err := run("ps", "--profile", "1")
+	if err != nil {
+		t.Fatalf("ssh ps --profile 1 failed: %v (out=%s)", err, psOut)
+	}
+	for _, want := range []string{"SESSION", "NAME", "PROFILE", "STATUS", "3f8a1c2d", "logs", "prod/api", "attached"} {
+		if !strings.Contains(psOut, want) {
+			t.Errorf("ssh ps table missing %q:\n%s", want, psOut)
+		}
+	}
+
+	psEmpty, err := run("ps", "--profile", "2")
+	if err != nil || !strings.Contains(psEmpty, "No active SSH sessions.") {
+		t.Fatalf("ssh ps --profile 2 expected empty table, got out=%q err=%v", psEmpty, err)
+	}
+
+	// Remove profile 2 by ID and verify next add gets ID 3 (never reuses 2).
+	if _, err := run("remove", "2"); err != nil {
+		t.Fatalf("remove by profile ID 2 failed: %v", err)
+	}
+	if out, err := run("add", "alpha/box", "--host", "10.0.0.10", "--user", "root"); err != nil || !strings.Contains(out, "id: 3") {
+		t.Fatalf("new profile after remove did not get monotonic ID 3: out=%q err=%v", out, err)
+	}
+}
+
+func TestSSHExecBySessionShortIDAndProfileID(t *testing.T) {
+	runtimeDir, err := os.MkdirTemp("/tmp", "tavi-cmd-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(runtimeDir)
+	t.Setenv("TAVI_SSH_RUNTIME_DIR", runtimeDir)
+	configPath := filepath.Join(runtimeDir, "config.toml")
+	if err := os.WriteFile(configPath, []byte("next_id = 2\n[[connections]]\nid = 1\ngroup=\"production\"\nname=\"api\"\nhost=\"fixture\"\nuser=\"tester\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	endpoint := filepath.Join(runtimeDir, "9b4e701a0001.sock")
+	listener, err := net.Listen("unix", endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	state, _ := json.Marshal(map[string]any{"id": "9b4e701a0001", "name": "ops", "profile": "production/api", "status": "ready", "endpoint": endpoint})
+	_ = os.WriteFile(filepath.Join(runtimeDir, "9b4e701a0001.json"), state, 0600)
+	_ = os.WriteFile(filepath.Join(runtimeDir, "9b4e701a0001.token"), []byte("tok"), 0600)
+
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				var req sshclient.IPCRequest
+				if sshclient.ReadFrame(c, &req) != nil {
+					return
+				}
+				payload, _ := json.Marshal(sshclient.ExecResult{Stdout: []byte("hello:" + req.Command), ExitCode: 0})
+				_ = sshclient.WriteFrame(c, sshclient.IPCResponse{Version: 1, ID: req.ID, Data: payload})
+			}(conn)
+		}
+	}()
+
+	// Exec by numeric profile ID.
+	root1 := newSSHCommand()
+	var out1 bytes.Buffer
+	root1.SetOut(&out1)
+	root1.SetErr(&out1)
+	_ = root1.PersistentFlags().Set("config", configPath)
+	root1.SetArgs([]string{"exec", "1", "--", "uname"})
+	if err := root1.Execute(); err != nil || out1.String() != "hello:'uname'" {
+		t.Fatalf("exec by profile ID failed: out=%q err=%v", out1.String(), err)
+	}
+
+	// Exec by --session short ID prefix.
+	root2 := newSSHCommand()
+	var out2 bytes.Buffer
+	root2.SetOut(&out2)
+	root2.SetErr(&out2)
+	_ = root2.PersistentFlags().Set("config", configPath)
+	root2.SetArgs([]string{"exec", "--session", "9b4e", "--", "id"})
+	if err := root2.Execute(); err != nil || out2.String() != "hello:'id'" {
+		t.Fatalf("exec by --session short prefix failed: out=%q err=%v", out2.String(), err)
+	}
+}
+
+func TestSSHAmbiguousSelectionNonInteractiveAndInteractive(t *testing.T) {
+	runtimeDir, err := os.MkdirTemp("/tmp", "tavi-cmd-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(runtimeDir)
+	t.Setenv("TAVI_SSH_RUNTIME_DIR", runtimeDir)
+	configPath := filepath.Join(runtimeDir, "config.toml")
+	if err := os.WriteFile(configPath, []byte("next_id = 2\n[[connections]]\nid = 1\ngroup=\"prod\"\nname=\"api\"\nhost=\"fixture\"\nuser=\"tester\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, id := range []string{"aa1111110001", "aa2222220002"} {
+		data, _ := json.Marshal(map[string]any{"id": id, "profile": "prod/api", "status": "detached", "endpoint": filepath.Join(runtimeDir, id+".sock")})
+		_ = os.WriteFile(filepath.Join(runtimeDir, id+".json"), data, 0600)
+		_ = os.WriteFile(filepath.Join(runtimeDir, id+".token"), []byte("tok"), 0600)
+	}
+
+	// Non-interactive ambiguous short prefix returns SESSION_AMBIGUOUS (exit 2).
+	root := newSSHCommand()
+	var out bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(&out)
+	_ = root.PersistentFlags().Set("config", configPath)
+	root.SetArgs([]string{"detach", "aa"})
+	err = root.Execute()
+	var coded interface{ ExitCode() int }
+	if err == nil || !errors.As(err, &coded) || coded.ExitCode() != 2 || !strings.Contains(err.Error(), string(sshclient.CodeSessionAmbiguous)) {
+		t.Fatalf("non-interactive ambiguous prefix did not return SESSION_AMBIGUOUS exit 2: %v", err)
+	}
+
+	// Stop validation rejects missing target/profile and both specified.
+	for _, args := range [][]string{{"stop"}, {"stop", "aa11", "--profile", "1"}} {
+		r := newSSHCommand()
+		r.SetOut(&bytes.Buffer{})
+		r.SetErr(&bytes.Buffer{})
+		_ = r.PersistentFlags().Set("config", configPath)
+		r.SetArgs(args)
+		if e := r.Execute(); e == nil || !strings.Contains(e.Error(), string(sshclient.CodeConfigInvalid)) {
+			t.Fatalf("stop %v should fail with CONFIG_INVALID, got: %v", args, e)
+		}
+	}
+
+	// Interactive TTY hook: empty/q input cancels cleanly (exit 130).
+	origInteractive := sshIsInteractive
+	sshIsInteractive = func(_ *cobra.Command, jsonMode bool) bool { return !jsonMode }
+	defer func() { sshIsInteractive = origInteractive }()
+
+	rootCancel := newSSHCommand()
+	var cancelOut bytes.Buffer
+	rootCancel.SetIn(strings.NewReader("q\n"))
+	rootCancel.SetOut(&cancelOut)
+	rootCancel.SetErr(&cancelOut)
+	_ = rootCancel.PersistentFlags().Set("config", configPath)
+	rootCancel.SetArgs([]string{"detach", "aa"})
+	err = rootCancel.Execute()
+	if err == nil || !errors.As(err, &coded) || coded.ExitCode() != 130 || !strings.Contains(err.Error(), string(sshclient.CodeCancelled)) {
+		t.Fatalf("interactive cancel did not return CANCELLED exit 130: err=%v out=%s", err, cancelOut.String())
+	}
+	if !strings.Contains(cancelOut.String(), "aa111111") || !strings.Contains(cancelOut.String(), "aa222222") {
+		t.Fatalf("interactive prompt did not list ambiguous candidates:\n%s", cancelOut.String())
 	}
 }

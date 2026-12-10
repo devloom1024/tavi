@@ -17,6 +17,8 @@ const (
 	CodeAuthFailed         Code = "AUTH_FAILED"
 	CodeConnectFailed      Code = "CONNECT_FAILED"
 	CodeSessionAttached    Code = "SESSION_ATTACHED"
+	CodeSessionAmbiguous   Code = "SESSION_AMBIGUOUS"
+	CodeSessionConflict    Code = "SESSION_CONFLICT"
 	CodeSessionLost        Code = "SESSION_LOST"
 	CodeSessionBusy        Code = "SESSION_BUSY"
 	CodeExecUnknown        Code = "EXEC_OUTCOME_UNKNOWN"
@@ -29,10 +31,11 @@ const (
 )
 
 type Error struct {
-	Code    Code   `json:"code"`
-	Message string `json:"message"`
-	Exit    int    `json:"exitCode"`
-	Cause   error  `json:"-"`
+	Code       Code    `json:"code"`
+	Message    string  `json:"message"`
+	Exit       int     `json:"exitCode"`
+	Candidates []State `json:"candidates,omitempty"`
+	Cause      error   `json:"-"`
 }
 
 func (e *Error) Error() string {

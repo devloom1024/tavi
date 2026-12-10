@@ -18,9 +18,9 @@ Tavi 增加原生 SSH 客户端、持久化连接配置、会话生命周期和�
 
 连接配置和运行会话分开管理。
 
-连接配置描述用户想连接到哪里以及如何认证。运行会话表示一次实际建立的 SSH 连接，并拥有独立的 Session ID。
+连接配置（Profile）描述用户想连接到哪里以及如何认证，具备持久化自增数字 ID（`1, 2, 3...`，删除后不复用）和分组路径名（`group/name`，例如 `production/api`）。运行会话（Session）表示一次实际建立的 SSH 连接，拥有独立的随机 Session ID 以及可选的人类可读别名（`--name`）。
 
-默认同一个连接配置只运行一个活跃会话。后续可以通过显式选项允许同一配置建立多个并行会话。
+同一个连接配置默认允许建立多个独立的并行会话（各自独立 Session Worker 和 `*ssh.Client`，故障隔离），多个会话共享 Credential Broker 的内存凭据缓存。单条会话内部继续复用连接执行远程命令、端口转发和后续 SFTP。连接复用（类似 OpenSSH `ControlMaster`）保留为后续可选能力。
 
 ~~~mermaid
 flowchart LR
@@ -35,53 +35,66 @@ flowchart LR
 
 ### 3.1 连接和会话
 
+命令采用扁平风格，并严格区分两类位置参数：
+
+- `<profile>`：永远指连接配置，支持持久化自增数字 ID（如 `1`）或 `group/name` 路径名（如 `production/api`）。
+- `<session>`：永远指运行中的会话，支持完整 Session ID、唯一短 ID 前缀（如 `3f8a1c2d` 或 `3f`）或创建时通过 `--name` 指定的会话别名。
+- 需要按配置批量筛选会话时，使用显式选项 `--profile <profile>`。
+
 ~~~text
 tavi ssh list
-tavi ssh start production/api
-tavi ssh connect production/api
-tavi ssh attach production/api
-tavi ssh detach production/api
-tavi ssh exec production/api -- uname -a
-tavi ssh stop production/api
-tavi ssh restart production/api
-tavi ssh kill production/api
+tavi ssh ps [--profile <profile>]
+tavi ssh start <profile> [--name <alias>] [--reuse] [--no-forward]
+tavi ssh connect <profile> [--name <alias>] [--no-forward]
+tavi ssh attach [<session>]
+tavi ssh detach <session>
+tavi ssh exec <profile> -- uname -a
+tavi ssh exec --session <session> -- uname -a
+tavi ssh stop <session> | --profile <profile>
+tavi ssh restart <session>
+tavi ssh kill <session> | --profile <profile>
 ~~~
 
 命令语义如下。
 
-- list 显示连接配置和运行会话
-- start 在后台建立会话，不附着终端
-- connect 执行 start 和 attach
-- attach 连接已有会话的交互式 Shell
+- list 以表格展示所有连接配置（含持久化数字 ID、路径名、目标地址、认证方式、当前活跃会话数和备注）
+- ps 以表格展示运行中的会话（含 8 位短 Session ID、别名、所属配置、状态、运行时长、过期倒计时和 PID），支持 `--profile` 过滤
+- start 默认在后台新建独立会话并返回会话信息；仅在显式指定 `--reuse` 时复用已有活跃会话
+- connect 默认新建独立会话并立即附着交互式终端；远端正常 `exit` 退出 Shell 后自动停止并清理该会话，主动 detach 时保留后台运行
+- attach 附着已有会话的交互式 Shell；目标已被占用返回 `SESSION_ATTACHED`；交互终端下不传参时弹出可附着会话列表供选择
 - detach 退出本地终端，保留远程 Shell 和 Worker
-- exec 在已有 SSH 连接上创建独立远程 Channel
-- stop 等待活动任务结束后正常关闭
-- restart 关闭当前会话并建立新会话
-- kill 强制结束 Worker、Shell、命令和端口转发
+- exec 在已有 SSH 连接上创建独立远程 Channel；传 `<profile>` 自动复用该配置最近活跃的健康会话，传 `--session <session>` 在指定会话执行
+- stop 等待活动任务结束后正常关闭指定会话（或配合 `--profile` 关闭某配置下全部会话）
+- restart 关闭指定会话并按相同配置和别名建立新会话
+- kill 强制结束指定会话的 Worker、Shell、命令和端口转发（或配合 `--profile` 强制关闭某配置下全部会话）
+
+当 `<session>` 短前缀命中多条会话，或非交互模式下省略必要参数时：
+- 交互式终端（TTY 且非 `--json`）：现场展示编号列表供用户选择，默认回车取消。
+- 非交互 / 脚本 / `--json` / Agent 调用：不等待输入，立即返回结构化错误 `SESSION_AMBIGUOUS`（退出码 2）并附带候选会话信息。
 
 ### 3.2 连接配置管理
 
 ~~~text
 tavi ssh add production/api --host 10.0.0.8 --user deploy
-tavi ssh update production/api
-tavi ssh remove production/api
+tavi ssh update <profile>
+tavi ssh remove <profile>
 tavi ssh group list
 tavi ssh group add production
 ~~~
 
-连接名称使用分组路径，例如 production/api。一次性连接可以使用独立的 tavi ssh direct 入口，不与已保存连接名称混用。
+连接名称使用分组路径，例如 production/api，新增时自动分配持久化自增数字 ID。一次性连接可以使用独立的 tavi ssh direct 入口，不与已保存连接名称混用。
 
 ### 3.3 凭据管理
 
 ~~~text
 tavi ssh auth status
-tavi ssh auth unlock
+tavi ssh auth unlock <profile>
 tavi ssh auth lock
-tavi ssh auth clear production/api
+tavi ssh auth clear <profile>
 ~~~
 
 - status 显示 Credential Broker 是否运行、缓存数量和剩余时间
-- unlock 主动读取并缓存凭据
+- unlock 主动读取并缓存指定配置的凭据
 - lock 立即清除内存凭据
 - clear 删除指定连接在系统密钥链中的凭据引用
 
@@ -98,11 +111,14 @@ tavi ssh auth clear production/api
 配置示例：
 
 ~~~toml
+next_id = 2
+
 [[groups]]
 name = "production"
 
 [[connections]]
-name = "production/api"
+id = 1
+name = "api"
 group = "production"
 host = "10.0.0.8"
 port = 22
@@ -268,7 +284,8 @@ stateDiagram-v2
 
 ~~~json
 {
-  "id": "session-01H...",
+  "id": "3f8a1c2d...",
+  "name": "logs",
   "profile": "production/api",
   "pid": 12345,
   "status": "attached",
@@ -335,6 +352,7 @@ reconnect_backoff = "2s"
 - AUTH_FAILED SSH 认证失败
 - CONNECT_FAILED 网络或 SSH 握手失败
 - SESSION_ATTACHED 会话已经被占用
+- SESSION_AMBIGUOUS 会话标识符匹配到多个活跃会话
 - SESSION_LOST 已建立会话失联
 - SESSION_BUSY 会话仍有活动任务
 - EXEC_OUTCOME_UNKNOWN 远程命令结果未知
