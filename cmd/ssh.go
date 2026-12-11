@@ -54,37 +54,19 @@ func newSSHCommand() *cobra.Command {
 	root.PersistentFlags().StringVar(&configPath, "config", "", "SSH TOML configuration")
 	root.PersistentFlags().BoolVar(&jsonMode, "json", false, "Output structured JSON")
 
-	load := func() (*sshclient.Config, error) {
+	loadConfig := func(loader func(string, string) (*sshclient.Config, error)) (*sshclient.Config, error) {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return nil, err
 		}
-		return sshclient.LoadConfig(configPath, home)
+		return loader(configPath, home)
 	}
-	loadOrCreate := func() (*sshclient.Config, error) {
-		cfg, err := load()
-		if err == nil {
-			return cfg, nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-		home, e := os.UserHomeDir()
-		if e != nil {
-			return nil, e
-		}
-		path := configPath
-		if path == "" {
-			path, e = sshclient.DefaultPath(home)
-			if e != nil {
-				return nil, e
-			}
-		}
-		return &sshclient.Config{Path: path, NextID: 1, Groups: map[string]sshclient.Group{}, Connections: map[string]sshclient.Profile{}}, nil
+	load := func() (*sshclient.Config, error) {
+		return loadConfig(sshclient.LoadConfig)
 	}
 	manager := func(ctx context.Context, cfg *sshclient.Config) *sshclient.RuntimeManager {
 		ensureBroker(ctx)
-		return sshclient.NewRuntimeManager(cfg, broker, os.Getenv("TAVI_SSH_RUNTIME_DIR"), "")
+		return sshclient.NewRuntimeManager(cfg, broker, runtimeDir, "")
 	}
 	outputJSON := func(cmd *cobra.Command, value any) error {
 		data, err := json.Marshal(value)
@@ -104,7 +86,8 @@ func newSSHCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			sessions, stateErr := manager(cmd.Context(), cfg).ActiveSessions(cmd.Context(), "")
+			m := sshclient.NewRuntimeManager(cfg, nil, runtimeDir, "")
+			sessions, stateErr := m.ActiveSessions(cmd.Context(), "")
 			counts := map[string]int{}
 			for _, s := range sessions {
 				if s.Status != sshclient.StatusStopped {
@@ -159,7 +142,8 @@ func newSSHCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			sessions, stateErr := manager(cmd.Context(), cfg).ActiveSessions(cmd.Context(), psProfile)
+			m := sshclient.NewRuntimeManager(cfg, nil, runtimeDir, "")
+			sessions, stateErr := m.ActiveSessions(cmd.Context(), psProfile)
 			if jsonMode {
 				if err := outputJSON(cmd, map[string]any{"sessions": sessions, "error": stateErr}); err != nil {
 					return err
@@ -206,12 +190,9 @@ func newSSHCommand() *cobra.Command {
 		Short: "Add an SSH profile group",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := loadOrCreate()
+			cfg, err := loadConfig(sshclient.LoadConfigForAdd)
 			if err != nil {
 				return err
-			}
-			if cfg.Groups == nil {
-				cfg.Groups = map[string]sshclient.Group{}
 			}
 			cfg.Groups[args[0]] = sshclient.Group{}
 			if err := cfg.Save(); err != nil {
@@ -232,7 +213,7 @@ func newSSHCommand() *cobra.Command {
 		Short: "Add an SSH connection profile",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := loadOrCreate()
+			cfg, err := loadConfig(sshclient.LoadConfigForAdd)
 			if err != nil {
 				return err
 			}

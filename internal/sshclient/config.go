@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+
+	"tavi/internal/config"
 )
 
 const (
@@ -125,17 +127,23 @@ func NormalizeName(name string) string {
 	return strings.Trim(strings.Join(strings.FieldsFunc(name, func(r rune) bool { return r == '/' }), "/"), "/")
 }
 func DefaultPath(home string) (string, error) {
-	base := os.Getenv("XDG_CONFIG_HOME")
-	if !filepath.IsAbs(base) {
-		if !filepath.IsAbs(home) {
-			return "", fmt.Errorf("home directory must be absolute")
-		}
-		base = filepath.Join(home, ".config")
+	path := config.UserPath(home, filepath.Join("ssh", "config.toml"))
+	if path == "" {
+		return "", fmt.Errorf("home directory must be absolute")
 	}
-	return filepath.Join(base, "tavi", "ssh", "config.toml"), nil
+	return path, nil
 }
 
 func LoadConfig(path, home string) (*Config, error) {
+	return loadConfig(path, home, path == "")
+}
+
+// LoadConfigForAdd allows add commands to create a new configuration at an explicit path.
+func LoadConfigForAdd(path, home string) (*Config, error) {
+	return loadConfig(path, home, true)
+}
+
+func loadConfig(path, home string, allowMissing bool) (*Config, error) {
 	if path == "" {
 		var err error
 		path, err = DefaultPath(home)
@@ -143,11 +151,16 @@ func LoadConfig(path, home string) (*Config, error) {
 			return nil, err
 		}
 	}
+	c := &Config{NextID: 1, Groups: map[string]Group{}, Connections: map[string]Profile{}, Path: path}
 	data, err := os.ReadFile(path)
 	if err != nil {
+		if allowMissing && os.IsNotExist(err) {
+			if exists, statErr := config.Exists(path); !exists && statErr == nil {
+				return c, nil
+			}
+		}
 		return nil, sshError(CodeConfigInvalid, fmt.Sprintf("cannot read SSH configuration: %s", path), 2, err)
 	}
-	c := &Config{Groups: map[string]Group{}, Connections: map[string]Profile{}, Path: path}
 	if err = decodeTOML(data, c); err != nil {
 		return nil, sshError(CodeConfigInvalid, "invalid SSH TOML configuration", 2, err)
 	}

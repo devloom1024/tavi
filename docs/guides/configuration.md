@@ -9,12 +9,15 @@ XDG 基础目录规范为配置、数据、缓存、持久状态和会话运行�
 | [JDK/Maven 工具链](maven.md#配置文件) | `.tavi/configs/config.toolchain.toml` | `$XDG_CONFIG_HOME/tavi/config.toolchain.toml` |
 | [Maven 执行设置](maven.md#配置文件) | `.tavi/configs/config.mvn.toml` | `$XDG_CONFIG_HOME/tavi/config.mvn.toml` |
 | [MCP Server](mcp.md#配置文件) | `.tavi/configs/config.mcp.json` | `$XDG_CONFIG_HOME/tavi/config.mcp.json` |
+| SSH 连接和分组 | 仅用户级 | `$XDG_CONFIG_HOME/tavi/ssh/config.toml` |
 | [编辑器启动器](editors.md#定位和保存启动器) | 仅用户级 | `$XDG_CONFIG_HOME/tavi/config.open.toml` |
 | [全局日志](logging.md#日志配置文件) | 仅用户级 | `$XDG_CONFIG_HOME/tavi/config.log.toml` |
 
-用户文件缺失时，按 `XDG_CONFIG_DIRS` 的顺序查找各目录的 `tavi/` 子目录，并使用找到的第一份文件。macOS 和 Linux 用冒号分隔目录，变量为空时默认为 `/etc/xdg`。Windows 用分号分隔目录，变量为空时跳过系统目录。无论平台都只采用绝对路径。工具链初始化和编辑器保存写入用户目录。
+除 SSH 外，用户文件缺失时，按 `XDG_CONFIG_DIRS` 的顺序查找各目录的 `tavi/` 子目录，并使用找到的第一份文件。macOS 和 Linux 用冒号分隔目录，变量为空时默认为 `/etc/xdg`。Windows 用分号分隔目录，变量为空时跳过系统目录。无论平台都只采用绝对路径。工具链初始化和编辑器保存写入用户目录。
 
 项目配置仍按各工具的项目查找规则定位。MCP 还可以显式选择配置文件。[Maven 配置查找](maven.md#配置文件) · [MCP 配置查找](mcp.md#配置文件)
+
+默认 SSH 配置缺失时，`tavi ssh list` 和 `tavi ssh group list` 显示空列表。首次执行 `tavi ssh add` 或 `tavi ssh group add` 时写入配置文件。MCP 自动查找不到配置时，`tavi mcp` 返回空的 Server 列表。显式指定的配置文件缺失时，读取命令会报告其路径。
 
 ## 日志配置文件
 

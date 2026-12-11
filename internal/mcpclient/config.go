@@ -70,7 +70,6 @@ func LoadConfig(explicit, dir, home string) (*Config, error) {
 
 type configFile struct {
 	path, source string
-	missing      bool
 }
 
 func loadConfig(explicit, dir, home string) (*Config, configFile, error) {
@@ -103,8 +102,9 @@ func loadConfig(explicit, dir, home string) (*Config, configFile, error) {
 	data, err := os.ReadFile(selected)
 	if err != nil {
 		if automatic && os.IsNotExist(err) {
-			exists, statErr := config.Exists(selected)
-			file.missing = !exists && statErr == nil
+			if exists, statErr := config.Exists(selected); !exists && statErr == nil {
+				return &Config{Path: selected, Project: project, Dir: dir}, file, nil
+			}
 		}
 		return nil, file, failure("CONFIG_NOT_FOUND", fmt.Sprintf("cannot read configuration: %s", selected), 2)
 	}

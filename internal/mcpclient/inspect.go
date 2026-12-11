@@ -9,9 +9,6 @@ func InspectConfig(explicit, dir, home, name string, detail bool) (configview.Re
 	var report configview.Report
 	cfg, file, err := loadConfig(explicit, dir, home)
 	report.File("MCP config", file.path, file.source)
-	if file.missing && name == "" {
-		return report, nil
-	}
 	if err != nil || !detail {
 		return report, err
 	}

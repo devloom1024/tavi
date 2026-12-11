@@ -91,6 +91,57 @@ func TestSSH081JSONProtocolDoesNotDependOnHumanLocale(t *testing.T) {
 	}
 }
 
+func TestSSHFirstRunWithoutConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("TAVI_SSH_RUNTIME_DIR", filepath.Join(home, "runtime"))
+	path := filepath.Join(home, ".config", "tavi", "ssh", "config.toml")
+
+	run := func(args ...string) (string, error) {
+		root := newSSHCommand()
+		var out bytes.Buffer
+		root.SetOut(&out)
+		root.SetErr(&out)
+		root.SetArgs(args)
+		err := root.Execute()
+		return out.String(), err
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"list"}, "No SSH profiles configured."},
+		{[]string{"list", "--json"}, `{"error":null,"profiles":[],"sessions":[]}`},
+		{[]string{"ps"}, "No active SSH sessions."},
+		{[]string{"group", "list"}, "No SSH groups configured."},
+	} {
+		if out, err := run(tc.args...); err != nil || strings.TrimSpace(out) != tc.want {
+			t.Fatalf("ssh %v: output = %q, error = %v", tc.args, out, err)
+		}
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatalf("read-only commands should leave the config absent, stat error = %v", err)
+	}
+	if _, err := run("list", "--config", path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing explicit file: %v", err)
+	}
+	if out, err := run("add", "dev/api", "--host", "fixture", "--user", "tester"); err != nil || !strings.Contains(out, "id: 1") {
+		t.Fatalf("add first profile: output = %q, error = %v", out, err)
+	}
+	if out, err := run("list"); err != nil || !strings.Contains(out, "dev/api") {
+		t.Fatalf("list persisted profile: output = %q, error = %v", out, err)
+	}
+	if err := os.WriteFile(path, []byte("[[connections]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var configErr *sshclient.Error
+	if _, err := run("list"); !errors.As(err, &configErr) || configErr.Code != sshclient.CodeConfigInvalid {
+		t.Fatalf("invalid default file: %v", err)
+	}
+}
+
 func TestSSHExecStripsDelimiterAndPropagatesRemoteExit(t *testing.T) {
 	runtimeDir, err := os.MkdirTemp("/tmp", "tavi-cmd-")
 	if err != nil {
