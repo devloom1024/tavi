@@ -1,0 +1,332 @@
+package cmd
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"text/tabwriter"
+
+	"github.com/spf13/cobra"
+
+	"tavi/internal/i18n"
+	"tavi/internal/javarun"
+	"tavi/internal/process"
+	"tavi/internal/tools/maven"
+	"tavi/internal/util"
+)
+
+type javaRunOptions struct {
+	target, module, main string
+	list, dryRun         bool
+}
+
+func newRunCommand() *cobra.Command {
+	group := &cobra.Command{
+		Use: "run", Short: "Run application entry points", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
+	}
+	var options javaRunOptions
+	java := &cobra.Command{
+		Use:   "java [file or directory] [-- program arguments...]",
+		Short: "Run Java source files and Maven application classes",
+		Example: "  tavi run java Hello.java -- --name Alice\n  tavi run java ./project --list\n" +
+			"  tavi run java --target api\n  tavi run java --module apps/api --class com.example.Main",
+		RunE: options.run,
+	}
+	java.Flags().StringVar(&options.target, "target", "", "Select a configured Java target")
+	java.Flags().StringVar(&options.module, "module", "", "Select a Maven module by its project-relative path")
+	java.Flags().StringVar(&options.main, "class", "", "Select a Java main class")
+	java.Flags().BoolVar(&options.list, "list", false, "List configured and discovered Java targets")
+	java.Flags().BoolVar(&options.dryRun, "dry-run", false, "Preview the build and Java launch")
+	group.AddCommand(java)
+	return group
+}
+
+func (o *javaRunOptions) run(cmd *cobra.Command, args []string) error {
+	var programArgs []string
+	if dash := cmd.ArgsLenAtDash(); dash >= 0 {
+		programArgs, args = append([]string{}, args[dash:]...), args[:dash]
+	}
+	if len(args) > 1 {
+		return i18n.Errorf("provide one Java file or directory and place program arguments after --")
+	}
+	if o.target != "" && (o.module != "" || o.main != "") {
+		return i18n.Errorf("--target cannot be combined with --module or --class")
+	}
+	if o.list && (o.target != "" || o.module != "" || o.main != "" || o.dryRun || programArgs != nil) {
+		return i18n.Errorf("--list accepts only a directory")
+	}
+
+	dir, err := deps.getwd()
+	if err != nil {
+		return err
+	}
+	if len(args) == 1 {
+		path := util.ResolvePath(args[0], dir)
+		info, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			dir = path
+		} else {
+			if o.list || o.target != "" || o.module != "" || o.main != "" {
+				return i18n.Errorf("a Java source file cannot be combined with target selection or --list")
+			}
+			dir = filepath.Dir(path)
+			project := javarun.Project{Root: dir, Kind: javarun.Source}
+			return o.launch(cmd, project, javarun.Target{File: path}, programArgs)
+		}
+	}
+	// On Windows and macOS the same project can be reached through different link paths.
+	dir, err = filepath.EvalSymlinks(dir)
+	if err != nil {
+		return err
+	}
+	project, err := javarun.LoadProject(dir, deps.userHomeDir())
+	if err != nil {
+		return err
+	}
+	target, err := o.selectTarget(cmd, project)
+	if err != nil || o.list {
+		return err
+	}
+	return o.launch(cmd, project, target, programArgs)
+}
+
+func (o javaRunOptions) selectTarget(cmd *cobra.Command, project javarun.Project) (javarun.Target, error) {
+	var empty javarun.Target
+	configured := project.ConfiguredTargets()
+	if o.target != "" {
+		if target, ok := project.ConfiguredTarget(o.target); ok {
+			return target, nil
+		}
+		return empty, i18n.Errorf("unknown Java target %q. Use --list to see available targets", o.target)
+	}
+	if o.module != "" {
+		if project.Kind != javarun.Maven || !filepath.IsLocal(o.module) {
+			return empty, i18n.Errorf("--module requires a Maven module path relative to the project root")
+		}
+		o.module = filepath.Clean(o.module)
+	}
+	if o.main != "" && !javarun.ValidMainClass(o.main) {
+		return empty, i18n.Errorf("invalid Java main class %q", o.main)
+	}
+	if o.module != "" && o.main != "" {
+		return javarun.Target{Module: o.module, Main: o.main}, nil
+	}
+	if !o.list && o.module == "" && o.main == "" && len(configured) > 0 {
+		if project.Default != "" {
+			target, _ := project.ConfiguredTarget(project.Default)
+			return target, nil
+		}
+		return chooseJavaTarget(cmd, project, configured)
+	}
+
+	java, err := resolveJavaAt(project.Root)
+	if err != nil {
+		return empty, err
+	}
+	discovered, err := project.Discover(cmd.Context(), java)
+	if err != nil {
+		return empty, err
+	}
+	if o.list {
+		discovered = append(configured, omitConfiguredJavaTargets(project, discovered, configured)...)
+		return empty, writeJavaTargets(cmd, cmd.OutOrStdout(), project, discovered)
+	}
+	var matches []javarun.Target
+	for _, target := range discovered {
+		if (o.module == "" || target.Module == o.module) && (o.main == "" || target.Main == o.main) {
+			matches = append(matches, target)
+		}
+	}
+	return chooseJavaTarget(cmd, project, matches)
+}
+
+func omitConfiguredJavaTargets(project javarun.Project, discovered, configured []javarun.Target) []javarun.Target {
+	key := func(target javarun.Target) string {
+		if project.Kind == javarun.Source {
+			return util.ResolvePath(target.File, project.Root)
+		}
+		return target.Module + "\x00" + target.Main
+	}
+	seen := make(map[string]bool)
+	for _, target := range configured {
+		seen[key(target)] = true
+	}
+	var remaining []javarun.Target
+	for _, target := range discovered {
+		if id := key(target); !seen[id] {
+			seen[id] = true
+			remaining = append(remaining, target)
+		}
+	}
+	return remaining
+}
+
+func chooseJavaTarget(cmd *cobra.Command, project javarun.Project, targets []javarun.Target) (javarun.Target, error) {
+	switch len(targets) {
+	case 0:
+		return javarun.Target{}, i18n.Errorf("no runnable Java entry found in %q", project.Root)
+	case 1:
+		return targets[0], nil
+	}
+	if err := writeJavaTargets(cmd, cmd.ErrOrStderr(), project, targets); err != nil {
+		return javarun.Target{}, err
+	}
+	return javarun.Target{}, i18n.Errorf("multiple Java entries found. Choose a launch command from the list")
+}
+
+func writeJavaTargets(cmd *cobra.Command, output io.Writer, project javarun.Project, targets []javarun.Target) error {
+	t := commandTranslator(cmd)
+	if len(targets) == 0 {
+		_, err := fmt.Fprintln(output, t.Sprintf("no runnable Java entry found in %q", project.Root))
+		return err
+	}
+	table := tabwriter.NewWriter(output, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(table, strings.Join([]string{t.Text("Target"), t.Text("Module"), t.Text("Entry"),
+		t.Text("Source"), t.Text("Launch command")}, "\t"))
+	prefix := "tavi run java "
+	projectCommand := prefix + quoteJavaSelection(project.Root)
+	for _, target := range targets {
+		source := t.Text("discovered")
+		var selection string
+		switch {
+		case target.Name != "":
+			source = t.Text("configured")
+			if target.Name == project.Default {
+				source = t.Text("configured (default)")
+			}
+			selection = projectCommand + " --target " + quoteJavaSelection(target.Name)
+		case target.File != "":
+			selection = prefix + quoteJavaSelection(util.ResolvePath(target.File, project.Root))
+		default:
+			selection = projectCommand + " --module " + quoteJavaSelection(target.Module) + " --class " + quoteJavaSelection(target.Main)
+		}
+		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\n", target.Name, target.Module, target.DisplayEntry(), source, selection)
+	}
+	return table.Flush()
+}
+
+func quoteJavaSelection(value string) string {
+	if strings.ContainsAny(value, " \t\r\n\"'$;&|<>*?()[]{}`!#~\\") {
+		if runtime.GOOS == "windows" {
+			return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+		}
+		return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
+	}
+	return value
+}
+
+func (o *javaRunOptions) launch(cmd *cobra.Command, project javarun.Project, target javarun.Target, args []string) error {
+	if args == nil {
+		args = target.Args
+	}
+	workDir := project.Root
+	if project.Kind == javarun.Source && target.Name == "" {
+		workDir = filepath.Dir(util.ResolvePath(target.File, project.Root))
+	}
+	if target.WorkDir != "" {
+		workDir = util.ResolvePath(target.WorkDir, project.Root)
+	}
+	if info, err := os.Stat(workDir); err != nil || !info.IsDir() {
+		return i18n.Errorf("Java working directory does not exist: %q", workDir)
+	}
+
+	var java string
+	javaArgs := append([]string(nil), target.JVMArgs...)
+	if project.Kind == javarun.Source {
+		path := util.ResolvePath(target.File, project.Root)
+		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() || filepath.Ext(path) != ".java" {
+			return i18n.Errorf("Java source file must be an existing .java file: %q", path)
+		}
+		var err error
+		java, err = resolveJavaAt(project.Root)
+		if err != nil {
+			return err
+		}
+		javaArgs = append(javaArgs, path)
+	} else {
+		cfg, err := javaMavenConfig(project.Root)
+		if err != nil {
+			return err
+		}
+		java = cfg.JavaCmd
+		build, err := javarun.MavenBuildCommand(cmd.Context(), cfg, target.Module)
+		if err != nil {
+			return err
+		}
+		classpath := "<Maven runtime classpath>"
+		if o.dryRun {
+			if _, err := fmt.Fprintln(cmd.OutOrStdout(), process.Render(build)); err != nil {
+				return err
+			}
+		} else {
+			classpath, err = javarun.MavenClasspath(build, target.Module, cmd.ErrOrStderr())
+			if err != nil {
+				return err
+			}
+		}
+		javaArgs = append(javaArgs, "-cp", classpath, target.Main)
+	}
+	return runJavaProcess(cmd, java, workDir, append(javaArgs, args...), o.dryRun)
+}
+
+func resolveJavaAt(dir string) (string, error) {
+	env := deps.lookupEnv()
+	shared, err := sharedLoader().Load(dir, deps.userHomeDir(), env)
+	if err != nil {
+		return "", err
+	}
+	java, err := shared.Java(env)
+	if err != nil {
+		return "", err
+	}
+	return locateJava(java.JavaCmd)
+}
+
+func locateJava(configured string) (string, error) {
+	if configured != "" {
+		if info, err := os.Stat(configured); err != nil || info.IsDir() {
+			return "", i18n.Errorf("java executable not found: %s", configured)
+		}
+		return filepath.Abs(configured)
+	}
+	java, err := exec.LookPath("java")
+	if err != nil {
+		return "", i18n.Errorf("Java executable not found. Register a JDK or set JAVA_HOME")
+	}
+	return java, nil
+}
+
+func javaMavenConfig(dir string) (maven.Config, error) {
+	env, err := loadMavenConfigWith(func() (string, error) { return dir, nil })
+	if err != nil {
+		return maven.Config{}, err
+	}
+	cfg, err := deps.resolve(env.Project, env.Global, env.Env, dir)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.JavaCmd, err = locateJava(cfg.JavaCmd)
+	if err != nil {
+		return cfg, err
+	}
+	return cfg, maven.Validate(cfg)
+}
+
+func runJavaProcess(cmd *cobra.Command, java, dir string, args []string, dryRun bool) error {
+	command := exec.CommandContext(cmd.Context(), java, args...)
+	command.Dir = dir
+	if dryRun {
+		_, err := fmt.Fprintln(cmd.OutOrStdout(), process.Render(command))
+		return err
+	}
+	command.Stdin, command.Stdout, command.Stderr = cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()
+	return process.Exec(command)
+}

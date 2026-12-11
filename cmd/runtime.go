@@ -7,8 +7,12 @@ import (
 )
 
 func loadMavenConfig() (application.Context, error) {
+	return loadMavenConfigWith(deps.getwd)
+}
+
+func loadMavenConfigWith(getwd func() (string, error)) (application.Context, error) {
 	environment := application.Environment{
-		Getwd: deps.getwd, HomeDir: deps.userHomeDir,
+		Getwd: getwd, HomeDir: deps.userHomeDir,
 		LoadGlobal: deps.loadGlobal, LoadProject: deps.loadProject,
 		LookupEnv: deps.lookupEnv, DetectJDK: deps.detectJDKVersion, DetectJDKSource: toolchain.DetectJDK,
 	}

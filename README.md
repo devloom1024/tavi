@@ -22,6 +22,16 @@ bash ./run.sh install
 
 ## 快速开始
 
+### 运行 Java 程序
+
+```text
+tavi run java Hello.java -- --name Alice
+tavi run java --list
+tavi run java --target api
+```
+
+`tavi run java` 使用项目中的默认目标，或者自动查找当前目录中的 Java 入口。可提交启动配置让团队共用同一条命令。[Java 程序运行指南](docs/guides/java.md)
+
 ### 运行 Maven
 
 提前安装 JDK 和 Maven。首次使用时先注册安装路径，再到 Maven 项目目录选择版本。
