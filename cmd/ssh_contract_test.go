@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -142,12 +143,22 @@ func TestSSHFirstRunWithoutConfig(t *testing.T) {
 	}
 }
 
-func TestSSHExecStripsDelimiterAndPropagatesRemoteExit(t *testing.T) {
-	runtimeDir, err := os.MkdirTemp("/tmp", "tavi-cmd-")
+func shortSSHRuntimeDir(t *testing.T) string {
+	t.Helper()
+	base := "/tmp"
+	if runtime.GOOS == "windows" {
+		base = ""
+	}
+	dir, err := os.MkdirTemp(base, "tavi-cmd-")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(runtimeDir)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+func TestSSHExecStripsDelimiterAndPropagatesRemoteExit(t *testing.T) {
+	runtimeDir := shortSSHRuntimeDir(t)
 	t.Setenv("TAVI_SSH_RUNTIME_DIR", runtimeDir)
 	listener, endpoint, err := listenTestSSHWorker(runtimeDir, "worker")
 	if err != nil {
@@ -208,11 +219,7 @@ func TestSSHExecStripsDelimiterAndPropagatesRemoteExit(t *testing.T) {
 }
 
 func TestSSHRemoveRejectsActiveSession(t *testing.T) {
-	runtimeDir, err := os.MkdirTemp("/tmp", "tavi-cmd-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(runtimeDir)
+	runtimeDir := shortSSHRuntimeDir(t)
 	t.Setenv("TAVI_SSH_RUNTIME_DIR", runtimeDir)
 	configPath := filepath.Join(runtimeDir, "config.toml")
 	if err := os.WriteFile(configPath, []byte("[[connections]]\ngroup=\"production\"\nname=\"api\"\nhost=\"fixture\"\nuser=\"tester\"\n"), 0600); err != nil {
@@ -244,11 +251,7 @@ func TestSSHRemoveRejectsActiveSession(t *testing.T) {
 }
 
 func TestSSHListAndPSTableAndProfileIDCLI(t *testing.T) {
-	runtimeDir, err := os.MkdirTemp("/tmp", "tavi-cmd-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(runtimeDir)
+	runtimeDir := shortSSHRuntimeDir(t)
 	t.Setenv("TAVI_SSH_RUNTIME_DIR", runtimeDir)
 	configPath := filepath.Join(runtimeDir, "config.toml")
 
@@ -350,11 +353,7 @@ func TestSSHListAndPSTableAndProfileIDCLI(t *testing.T) {
 }
 
 func TestSSHExecBySessionShortIDAndProfileID(t *testing.T) {
-	runtimeDir, err := os.MkdirTemp("/tmp", "tavi-cmd-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(runtimeDir)
+	runtimeDir := shortSSHRuntimeDir(t)
 	t.Setenv("TAVI_SSH_RUNTIME_DIR", runtimeDir)
 	configPath := filepath.Join(runtimeDir, "config.toml")
 	if err := os.WriteFile(configPath, []byte("next_id = 2\n[[connections]]\nid = 1\ngroup=\"production\"\nname=\"api\"\nhost=\"fixture\"\nuser=\"tester\"\n"), 0600); err != nil {
@@ -412,11 +411,7 @@ func TestSSHExecBySessionShortIDAndProfileID(t *testing.T) {
 }
 
 func TestSSHAmbiguousSelectionNonInteractiveAndInteractive(t *testing.T) {
-	runtimeDir, err := os.MkdirTemp("/tmp", "tavi-cmd-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(runtimeDir)
+	runtimeDir := shortSSHRuntimeDir(t)
 	t.Setenv("TAVI_SSH_RUNTIME_DIR", runtimeDir)
 	configPath := filepath.Join(runtimeDir, "config.toml")
 	if err := os.WriteFile(configPath, []byte("next_id = 2\n[[connections]]\nid = 1\ngroup=\"prod\"\nname=\"api\"\nhost=\"fixture\"\nuser=\"tester\"\n"), 0600); err != nil {
@@ -436,7 +431,7 @@ func TestSSHAmbiguousSelectionNonInteractiveAndInteractive(t *testing.T) {
 	root.SetErr(&out)
 	_ = root.PersistentFlags().Set("config", configPath)
 	root.SetArgs([]string{"detach", "aa"})
-	err = root.Execute()
+	err := root.Execute()
 	var coded interface{ ExitCode() int }
 	if err == nil || !errors.As(err, &coded) || coded.ExitCode() != 2 || !strings.Contains(err.Error(), string(sshclient.CodeSessionAmbiguous)) {
 		t.Fatalf("non-interactive ambiguous prefix did not return SESSION_AMBIGUOUS exit 2: %v", err)

@@ -384,11 +384,7 @@ func runNativeScenario(t *testing.T, id string) error {
 func runAgentDenialScenario(t *testing.T) error {
 	fixture := newSSHFixture(t, "", true)
 	known := fixture.KnownHosts(t, fixture.hostKey)
-	dir, err := os.MkdirTemp("/tmp", "tavi-agent-")
-	if err != nil {
-		return err
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir := shortTempDir(t, "tavi-agent-")
 	path := (&RuntimeManager{Runtime: dir}).endpoint(filepath.Base(dir) + "-agent")
 	listener, err := listenEndpoint(path)
 	if err != nil {
@@ -1026,11 +1022,7 @@ func runStopScenario(t *testing.T, id string) error {
 }
 
 func runUnresponsiveStopScenario(t *testing.T) error {
-	runtimeDir, err := os.MkdirTemp("/tmp", "tavi-ssh-")
-	if err != nil {
-		return err
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(runtimeDir) })
+	runtimeDir := shortTempDir(t, "tavi-ssh-")
 	m := &RuntimeManager{Config: testConfig(), Runtime: runtimeDir, DrainTimeout: 30 * time.Millisecond}
 	endpoint := m.endpoint(filepath.Base(runtimeDir) + "-unresponsive")
 	listener, err := listenEndpoint(endpoint)
@@ -1373,14 +1365,23 @@ func TestSSHWorkerKeepsOneShellWaiterAcrossReattach(t *testing.T) {
 	_ = conn.shell.Close()
 }
 
-func shortRuntimeDir(t *testing.T) string {
+func shortTempDir(t *testing.T, pattern string) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "tavi-s-")
+	base := "/tmp"
+	if runtime.GOOS == "windows" {
+		base = ""
+	}
+	dir, err := os.MkdirTemp(base, pattern)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	return dir
+}
+
+func shortRuntimeDir(t *testing.T) string {
+	t.Helper()
+	return shortTempDir(t, "tavi-s-")
 }
 
 func TestCredentialBrokerRejectsUnauthenticatedRPC(t *testing.T) {

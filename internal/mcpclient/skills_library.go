@@ -162,7 +162,8 @@ func (l *SkillLibrary) prepareStore() error {
 func (l *SkillLibrary) excludeSourceFile(filename string, entry fs.DirEntry) bool {
 	filename = filepath.Clean(filename)
 	switch filename {
-	case l.ConfigPath, l.lockPath, l.guardPath(), l.root:
+	case l.ConfigPath, l.lockPath, l.guardPath(), l.root,
+		canonicalSkillPath(l.ConfigPath), canonicalSkillPath(l.lockPath), canonicalSkillPath(l.guardPath()):
 		return true
 	}
 	return excludeSkillMetadata(filename, entry)

@@ -22,6 +22,8 @@ func writeConfig(t *testing.T, path, text string) {
 func TestLoaderRejectsInvalidFiles(t *testing.T) {
 	for _, name := range []string{"global syntax", "project syntax", "global unknown field", "project unknown field"} {
 		t.Run(name, func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", "")
+			t.Setenv("XDG_CONFIG_DIRS", "")
 			project, home := t.TempDir(), t.TempDir()
 			path := config.Path(project, config.ToolchainFile)
 			if strings.HasPrefix(name, "global") {
@@ -40,6 +42,8 @@ func TestLoaderRejectsInvalidFiles(t *testing.T) {
 }
 
 func TestLoaderFindsNearestModuleAndStopsAtGitBoundary(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_CONFIG_DIRS", "")
 	outer, home := t.TempDir(), t.TempDir()
 	root := filepath.Join(outer, "repo")
 	module := filepath.Join(root, "module")
@@ -65,6 +69,8 @@ func TestLoaderFindsNearestModuleAndStopsAtGitBoundary(t *testing.T) {
 }
 
 func TestSharedJDKResolutionWithoutMaven(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_CONFIG_DIRS", "")
 	project, home := t.TempDir(), t.TempDir()
 	writeConfig(t, config.UserPath(home, config.ToolchainFile), "[defaults]\njdk='17'\nmaven='missing'\n[jdks]\n'17'='/jdk17'\n'21'='/jdk21'")
 	writeConfig(t, config.Path(project, config.ToolchainFile), "jdk='17'")
