@@ -25,7 +25,7 @@ cmd/
 
 internal/
   application/         # 环境加载、注册表和执行流程
-  config/              # 标准路径、Maven 文件读取和旧字段模型
+  config/              # XDG 路径、项目路径及 Maven 执行设置读取
   configview/          # 配置查询共用的报告结构
   i18n/                # 语言检测、内嵌词条与本地化错误
   toolchain/           # 共享配置、JDK 检测和 JDK/Maven 解析
@@ -50,17 +50,17 @@ internal/
 
 ```text
 项目：.tavi/configs/config.toolchain.toml + config.mvn.toml
-用户：~/.tavi/configs/config.toolchain.toml + config.mvn.toml
+用户：$XDG_CONFIG_HOME/tavi/config.toolchain.toml + config.mvn.toml
 环境变量：TAVI_*
 ```
 
-`config` 维护标准路径和 Maven 输入模型，其中旧工具链字段只承担迁移输入。`toolchain` 拥有新共享文件的模型、严格解码、模板及读取逻辑。新旧文件切换按作用域处理，具体规则集中维护在 [迁移说明](../guides/migration.md#迁移工具链与-maven-配置)。
+`config` 维护 XDG 路径和 Maven 输入模型。`toolchain` 负责共享文件的模型、严格解码、模板及读取逻辑。用户和系统目录规则见[配置指南](../guides/configuration.md#配置文件)。
 
-`application.Environment` 为 Maven 组合独立查找的执行设置与共享工具链；通过兼容输入适配将共享版本/注册表交给 Maven resolver，避免改动 launcher 行为。`tools/maven.Config` 保存最终执行值及来源。`application.Runner` 负责执行或预览；MCP 使用自己的配置模型和 Connection Provider。
+`application.Environment` 为 Maven 组合独立查找的执行设置与共享工具链，再把共享版本和注册表交给 Maven resolver。`tools/maven.Config` 保存最终执行值及来源。`application.Runner` 负责执行或预览；MCP 使用自己的配置模型和 Connection Provider。
 
 ### `toolchain`
 
-该层负责共享文件选择、迁移回退、JDK/Maven 安装选择和来源追踪。`Loader.Load` 独立查找用户与项目工具链文件；只有对应作用域的新文件缺失时才调用旧 Maven 读取器。新文件存在时不混入旧字段，损坏或未知字段报错。`LoadGlobal` 可只读取用户注册表，供 list 使用。
+该层负责共享文件选择、JDK/Maven 安装选择和来源追踪。`Loader.Load` 分别查找用户和项目工具链文件。损坏的文件或未知字段会报错。`LoadGlobal` 提供用户级注册表，供 `toolchain list` 使用。
 
 JDK 检测继续读取 `.java-version`、`pom.xml` 和 `.mvn/jdk.config`。`Context.Java` 使用独立的 JDK resolver，并标识 detected 来源；`ResolveMaven` 统一执行 Maven 安装路径的选择规则。它们可由其他 Java 子命令复用，不要求 Maven 设置或实际安装有效。当前不新增 java 执行入口。
 
@@ -125,12 +125,14 @@ tavi-darwin-arm64
 
 ### 发布流程
 
-推送到 `main` 会运行 [Release Please 工作流](../../.github/workflows/release-please.yml)，其配置指定 `CHANGELOG.md` 作为变更日志。[发布工作流](../../.github/workflows/release.yml) 在推送 `v*` 标签、发布 GitHub Release 或手动运行时触发，先运行测试，再构建各平台二进制、生成校验和并上传发布资产。
+- 推送到 `main` 会运行 Release Please。首次发布候选版本为 `0.1.0`，后续版本根据已发布版本及提交推导。仓库须允许 GitHub Actions 创建 PR。[Release Please 工作流](../../.github/workflows/release-please.yml)
+- 准备发布时，审查 Release Please 生成的发布 PR，核对版本和变更日志，并将手写的未发布说明归入对应版本。合并发布 PR 后，Release Please 创建标签和 GitHub Release，并直接调用二进制工作流。
+- 二进制工作流检出发布标签，运行三平台测试、构建六种二进制、生成 `checksums.txt` 并上传到同一 Release。手动发布 GitHub Release 也会触发此工作流。需要补传资产时，可以手动运行 `release` 并填写已有 Release 的标签。[二进制发布工作流](../../.github/workflows/release.yml)
 
 ### 验证入口
 
-本地运行 `go test ./... -count=1` 和 `go vet ./...`。[PR 测试工作流](../../.github/workflows/pr-test.yml) 在 Windows、Linux 和 macOS 上验证，另在 Linux 上运行 race 检测。
+本地通过[平台测试脚本](../guides/installation.md#单独构建和测试)运行测试，并执行 `go vet ./...`。[PR 测试工作流](../../.github/workflows/pr-test.yml) 在 Windows、Linux 和 macOS 上验证，另在 Linux 上运行 race 检测。
 
 - 命令层测试覆盖命令树和多级帮助、Maven 参数透传、配置查询及中英文输出。
-- 工具链与 Maven 测试覆盖配置迁移回退、安装选择、启动参数和预览。
+- 工具链与 Maven 测试覆盖配置查找、安装选择、启动参数和预览。
 - 编辑器测试覆盖 Windows 启动器识别。MCP 黑盒与连接管理测试见 [MCP 测试组织](mcp-client-design.md#5-测试组织)。

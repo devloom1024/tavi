@@ -1,9 +1,6 @@
 package cmd
 
 import (
-	"path/filepath"
-
-	"tavi/internal/config"
 	"tavi/internal/configview"
 	"tavi/internal/i18n"
 	"tavi/internal/toolchain"
@@ -36,8 +33,8 @@ func inspectToolchain(detail bool) (configview.Report, error) {
 }
 
 func addToolchainFiles(report *configview.Report, ctx toolchain.Context) {
-	report.File("User toolchain config", ctx.GlobalPath, "", filepath.Base(ctx.GlobalPath) != config.ToolchainFile)
-	report.File("Project toolchain config", ctx.ProjectPath, "", filepath.Base(ctx.ProjectPath) != config.ToolchainFile)
+	report.File("User toolchain config", ctx.GlobalPath, "")
+	report.File("Project toolchain config", ctx.ProjectPath, "")
 }
 
 func addToolchainSelection(report *configview.Report, ctx toolchain.Context, java toolchain.Java, maven toolchain.Maven) {

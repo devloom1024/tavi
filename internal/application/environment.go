@@ -52,10 +52,8 @@ func (e Environment) Load() (Context, error) {
 	}
 	env := e.LookupEnv()
 	loader := toolchain.Loader{
-		LoadLegacyGlobal:  func(string) (config.GlobalConfig, error) { return global, nil },
-		LoadLegacyProject: func(string) (config.ProjectConfig, error) { return project, nil },
-		DetectJDK:         e.DetectJDK,
-		DetectJDKSource:   e.DetectJDKSource,
+		DetectJDK:       e.DetectJDK,
+		DetectJDKSource: e.DetectJDKSource,
 	}
 	shared, err := loader.Load(dir, home, env)
 	ctx.Toolchain = shared
@@ -63,7 +61,7 @@ func (e Environment) Load() (Context, error) {
 		return ctx, err
 	}
 	project.JDK, project.Maven = shared.Project.JDK, shared.Project.Maven
-	global.Defaults.JDK, global.Defaults.Maven, global.Defaults.MavenHome = shared.Global.Defaults.JDK, shared.Global.Defaults.Maven, shared.Global.Defaults.MavenHome
+	global.Defaults.JDK, global.Defaults.Maven = shared.Global.Defaults.JDK, shared.Global.Defaults.Maven
 	global.JDKs, global.Mavens = shared.Global.JDKs, shared.Global.Mavens
 	ctx.Global, ctx.Project, ctx.Env = global, project, env
 	return ctx, nil

@@ -8,7 +8,7 @@ import (
 	"tavi/internal/config"
 )
 
-func TestEnvironmentUsesModulePathsAndLegacyUserConfig(t *testing.T) {
+func TestEnvironmentUsesModuleAndUserPaths(t *testing.T) {
 	root, home := t.TempDir(), t.TempDir()
 	module := filepath.Join(root, "module")
 	cwd := filepath.Join(module, "src")
@@ -18,10 +18,11 @@ func TestEnvironmentUsesModulePathsAndLegacyUserConfig(t *testing.T) {
 		}
 	}
 	files := map[string]string{
-		config.ProjectPath(root):      "jdk = '17'",
-		config.ProjectPath(module):    "jdk = '21'\nsettings = './maven/settings.xml'\nlocal_repo = './repository'",
-		config.LegacyProjectPath(cwd): "jdk = '8'",
-		config.LegacyGlobalPath(home): "[defaults]\njdk = '11'",
+		config.Path(root, config.ToolchainFile):     "jdk = '17'",
+		config.Path(module, config.ToolchainFile):   "jdk = '21'",
+		config.UserPath(home, config.ToolchainFile): "[defaults]\njdk = '11'",
+		config.ProjectPath(module):                  "settings = './maven/settings.xml'\nlocal_repo = './repository'",
+		config.GlobalPath(home):                     "[defaults]\nsettings = 'global.xml'",
 	}
 	for path, content := range files {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -43,7 +44,7 @@ func TestEnvironmentUsesModulePathsAndLegacyUserConfig(t *testing.T) {
 	if got.ProjectPath != config.ProjectPath(module) || got.Project.JDK != "21" ||
 		got.Project.Settings != filepath.Join(module, "maven", "settings.xml") ||
 		got.Project.LocalRepo != filepath.Join(module, "repository") || got.Dir != cwd ||
-		got.GlobalPath != config.LegacyGlobalPath(home) || got.Global.Defaults.JDK != "11" {
+		got.GlobalPath != config.GlobalPath(home) || got.Global.Defaults.JDK != "11" {
 		t.Fatalf("unexpected configuration: %#v", got)
 	}
 }
@@ -63,12 +64,21 @@ func TestEnvironmentUsesOnlyNewPathsAndPreservesJDKDetection(t *testing.T) {
 			if err := os.Mkdir(projectDir, 0700); err != nil {
 				t.Fatal(err)
 			}
+			if test.project != "" {
+				path := config.Path(projectDir, config.ToolchainFile)
+				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("jdk = '"+test.project+"'"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			detected := false
 			environment := Environment{
 				Getwd:   func() (string, error) { return projectDir, nil },
 				HomeDir: func() string { return homeDir },
 				LoadGlobal: func(path string) (config.GlobalConfig, error) {
-					if path != filepath.Join(homeDir, ".tavi", "configs", "config.mvn.toml") {
+					if path != config.GlobalPath(homeDir) {
 						t.Fatalf("unexpected global path: %s", path)
 					}
 					return config.GlobalConfig{Defaults: config.DefaultsConfig{JDK: "8"}}, nil
@@ -77,7 +87,7 @@ func TestEnvironmentUsesOnlyNewPathsAndPreservesJDKDetection(t *testing.T) {
 					if path != filepath.Join(projectDir, ".tavi", "configs", "config.mvn.toml") {
 						t.Fatalf("unexpected project path: %s", path)
 					}
-					return config.ProjectConfig{JDK: test.project}, nil
+					return config.ProjectConfig{}, nil
 				},
 				LookupEnv: func() map[string]string { return map[string]string{"TAVI_JDK": test.override} },
 				DetectJDK: func(string) string { detected = true; return "21" },

@@ -28,9 +28,6 @@ func ResolveMaven(project string, global Global, env map[string]string) (Maven, 
 	if version = global.Defaults.Maven; version != "" {
 		return registeredMaven(version, "global", "defaults.maven", global.Mavens)
 	}
-	if home := global.Defaults.MavenHome; home != "" {
-		return Maven{Home: filepath.Clean(home), Source: "global", Key: "defaults.maven_home"}, nil
-	}
 	for _, key := range []string{"MAVEN_HOME", "M2_HOME"} {
 		if home := env[key]; home != "" {
 			return Maven{Home: filepath.Clean(home), Source: "env", Key: key}, nil

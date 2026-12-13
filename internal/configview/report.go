@@ -26,7 +26,7 @@ func (r *Report) Status(label, value, source, status string) {
 	r.fields = append(r.fields, field{label: label, value: value, source: source, status: status})
 }
 
-func (r *Report) File(label, path, source string, legacy bool) {
+func (r *Report) File(label, path, source string) {
 	if path == "" {
 		return
 	}
@@ -35,8 +35,6 @@ func (r *Report) File(label, path, source string, legacy bool) {
 		status = "unreadable"
 	} else if !exists {
 		status = "missing"
-	} else if legacy {
-		status = "legacy fallback"
 	}
 	r.Status(label, path, source, status)
 }

@@ -103,13 +103,15 @@ func TestIdeaDiscoverySkipsIncompleteInstallation(t *testing.T) {
 func TestSavedIncompleteIdeaFallsBackWithoutRewritingSettings(t *testing.T) {
 	home, root := t.TempDir(), t.TempDir()
 	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_DIRS", t.TempDir())
 	stale := filepath.Join(root, "old", "bin", "idea64.exe")
 	good := filepath.Join(root, "custom", "bin", "idea64.exe")
 	writeTestLauncher(t, stale)
 	writeTestLauncher(t, good)
 	writeIdeaDescriptor(t, good)
 	t.Setenv("PATH", filepath.Dir(good))
-	if err := updateSettings(config.Path(home, config.OpenFile), "idea", stale); err != nil {
+	if err := updateSettings(home, config.UserPath(home, config.OpenFile), "idea", stale); err != nil {
 		t.Fatal(err)
 	}
 	var diagnostics bytes.Buffer
@@ -118,7 +120,7 @@ func TestSavedIncompleteIdeaFallsBackWithoutRewritingSettings(t *testing.T) {
 	if err != nil || got != good || !bytes.Contains(diagnostics.Bytes(), []byte("安装不完整")) {
 		t.Fatal(got, err, diagnostics.String())
 	}
-	saved, err := readSettings(config.Path(home, config.OpenFile))
+	saved, err := readSettings(config.UserPath(home, config.OpenFile))
 	if err != nil || saved.IDEA != stale {
 		t.Fatal("normal discovery rewrote settings", saved, err)
 	}

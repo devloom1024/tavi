@@ -2,17 +2,45 @@
 
 ## 配置文件
 
+XDG 基础目录规范为配置、数据、缓存、持久状态和会话运行文件指定了不同的位置。Tavi 在 Windows、macOS 和 Linux 上使用这套目录约定。用户配置目录为 `$XDG_CONFIG_HOME/tavi`。变量未设置、为空或为相对路径时，使用 `~/.config/tavi`。Windows 的 `~` 对应 `%USERPROFILE%`。[XDG 基础目录规范](https://specifications.freedesktop.org/basedir/0.8/#basics)
+
 | 配置 | 项目级路径 | 用户级路径 |
 | --- | --- | --- |
-| [JDK/Maven 工具链](maven.md#配置文件) | `.tavi/configs/config.toolchain.toml` | `~/.tavi/configs/config.toolchain.toml` |
-| [Maven 执行设置](maven.md#配置文件) | `.tavi/configs/config.mvn.toml` | `~/.tavi/configs/config.mvn.toml` |
-| [MCP Server](mcp.md#配置文件) | `.tavi/configs/config.mcp.json` | `~/.tavi/configs/config.mcp.json` |
-| [编辑器启动器](editors.md#定位和保存启动器) | 仅用户级 | `~/.tavi/configs/config.open.toml` |
+| [JDK/Maven 工具链](maven.md#配置文件) | `.tavi/configs/config.toolchain.toml` | `$XDG_CONFIG_HOME/tavi/config.toolchain.toml` |
+| [Maven 执行设置](maven.md#配置文件) | `.tavi/configs/config.mvn.toml` | `$XDG_CONFIG_HOME/tavi/config.mvn.toml` |
+| [MCP Server](mcp.md#配置文件) | `.tavi/configs/config.mcp.json` | `$XDG_CONFIG_HOME/tavi/config.mcp.json` |
+| SSH 连接和分组 | 仅用户级 | `$XDG_CONFIG_HOME/tavi/ssh/config.toml` |
+| [编辑器启动器](editors.md#定位和保存启动器) | 仅用户级 | `$XDG_CONFIG_HOME/tavi/config.open.toml` |
+| [全局日志](logging.md#日志配置文件) | 仅用户级 | `$XDG_CONFIG_HOME/tavi/config.log.toml` |
+
+除 SSH 外，用户文件缺失时，按 `XDG_CONFIG_DIRS` 的顺序查找各目录的 `tavi/` 子目录，并使用找到的第一份文件。macOS 和 Linux 用冒号分隔目录，变量为空时默认为 `/etc/xdg`。Windows 用分号分隔目录，变量为空时跳过系统目录。无论平台都只采用绝对路径。工具链初始化和编辑器保存写入用户目录。
+
+项目配置仍按各工具的项目查找规则定位。MCP 还可以显式选择配置文件。[Maven 配置查找](maven.md#配置文件) · [MCP 配置查找](mcp.md#配置文件)
+
+默认 SSH 配置缺失时，`tavi ssh list` 和 `tavi ssh group list` 显示空列表。首次执行 `tavi ssh add` 或 `tavi ssh group add` 时写入配置文件。MCP 自动查找不到配置时，`tavi mcp` 返回空的 Server 列表。显式指定的配置文件缺失时，读取命令会报告其路径。
+
+## 日志配置文件
+
+日志配置使用 `$XDG_CONFIG_HOME/tavi/config.log.toml`，未设置时使用 `~/.config/tavi/config.log.toml`。文件缺失时使用内置默认值，不影响业务命令执行。
+
+~~~bash
+tavi logs config show
+tavi logs config set level debug
+tavi logs config set retention-days 7
+~~~
+
+日志内容通过根级命令查看：
+
+~~~bash
+tavi logs view
+tavi logs follow
+~~~
+
+业务命令自己产生日志；`tavi logs` 只负责日志配置和查看。
 
 ## 查看配置
 
-
-在项目或模块目录执行 `tavi config`，可以查看 Maven、MCP、编辑器和工具链选中的配置文件，包括缺失和旧路径回退的情况。某一项读取失败时，总览仍会显示其余项，并以非零状态退出。查询只读取本地信息，无需启动 Maven、编辑器或 MCP Server。
+在项目或模块目录执行 `tavi config`，可以查看 Maven、MCP、编辑器和工具链选中的配置文件，并标记缺失的配置。某一项读取失败时，总览仍会显示其余项，并以非零状态退出。查询只读取本地信息，无需启动 Maven、编辑器或 MCP Server。
 
 | 命令 | 显示内容 |
 | --- | --- |
@@ -36,7 +64,7 @@
 ```powershell
 # PowerShell：仅改变当前终端及其后续进程的显示语言
 $env:TAVI_LANG = 'zh-CN'
-tavi help mcp call
+tavi help mcp request
 $env:TAVI_LANG = 'en'
 tavi toolchain info
 Remove-Item Env:TAVI_LANG  # 恢复自动选择

@@ -8,10 +8,7 @@ import (
 func InspectConfig(explicit, dir, home, name string, detail bool) (configview.Report, error) {
 	var report configview.Report
 	cfg, file, err := loadConfig(explicit, dir, home)
-	report.File("MCP config", file.path, file.source, file.legacy)
-	if file.missing && name == "" {
-		return report, nil
-	}
+	report.File("MCP config", file.path, file.source)
 	if err != nil || !detail {
 		return report, err
 	}
@@ -54,7 +51,7 @@ func InspectConfig(explicit, dir, home, name string, detail bool) (configview.Re
 }
 
 func transport(server ServerConfig) string {
-	if server.Command != "" && server.URL == "" {
+	if server.URL == "" && (server.Command != "" || server.Profile != "") {
 		return "stdio"
 	}
 	if server.URL != "" && server.Command == "" {

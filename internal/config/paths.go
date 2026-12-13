@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"tavi/internal/i18n"
 )
@@ -18,9 +19,57 @@ func Path(dir, name string) string {
 	return filepath.Join(dir, ".tavi", "configs", name)
 }
 
-// MavenPaths selects execution settings and the legacy toolchain fallback.
+// UserPath is the destination for new user settings.
+func UserPath(dir, name string) string {
+	base := os.Getenv("XDG_CONFIG_HOME")
+	if !filepath.IsAbs(base) {
+		if !filepath.IsAbs(dir) {
+			return ""
+		}
+		base = filepath.Join(dir, ".config")
+	}
+	return filepath.Join(base, "tavi", name)
+}
+
+// UserStatePath is the destination for user-scoped persistent state.
+// Tavi applies the XDG state directory convention on every platform.
+func UserStatePath(dir, name string) string {
+	base := os.Getenv("XDG_STATE_HOME")
+	if !filepath.IsAbs(base) {
+		if !filepath.IsAbs(dir) {
+			return ""
+		}
+		base = filepath.Join(dir, ".local", "state")
+	}
+	return filepath.Join(base, "tavi", name)
+}
+
+// UserConfig selects the user settings file or the first system default.
+func UserConfig(dir, name string) (string, error) {
+	primary := UserPath(dir, name)
+	if primary != "" {
+		if exists, err := Exists(primary); exists || err != nil {
+			return primary, err
+		}
+	}
+	systemDirs := os.Getenv("XDG_CONFIG_DIRS")
+	if systemDirs == "" && runtime.GOOS != "windows" {
+		systemDirs = "/etc/xdg"
+	}
+	for _, base := range filepath.SplitList(systemDirs) {
+		if filepath.IsAbs(base) {
+			candidate := filepath.Join(base, "tavi", name)
+			if exists, err := Exists(candidate); exists || err != nil {
+				return candidate, err
+			}
+		}
+	}
+	return primary, nil
+}
+
+// MavenPaths locates execution settings at each scope.
 func MavenPaths(dir, home string) (globalPath, projectPath, projectBase string, err error) {
-	globalPath, err = FirstExisting(GlobalPath(home), LegacyGlobalPath(home))
+	globalPath, err = UserConfig(home, MavenFile)
 	if err != nil {
 		return
 	}
@@ -33,38 +82,18 @@ func MavenProjectPath(dir, home string) (projectPath, projectBase string, err er
 	if err != nil || projectPath != "" {
 		return
 	}
-	projectPath = LegacyProjectPath(dir)
 	if !IsHome(dir, home) {
-		projectPath, err = FirstExisting(ProjectPath(dir), projectPath)
+		projectPath = ProjectPath(dir)
 	}
 	return
 }
 
 func GlobalPath(home string) string {
-	return Path(home, MavenFile)
+	return UserPath(home, MavenFile)
 }
 
 func ProjectPath(dir string) string {
 	return Path(dir, MavenFile)
-}
-
-func LegacyGlobalPath(home string) string {
-	return filepath.Join(home, ".tavi", "config.toml")
-}
-
-func LegacyProjectPath(dir string) string {
-	return filepath.Join(dir, ".tavi.toml")
-}
-
-// FirstExisting selects the primary file, then the legacy file. If both are
-// absent it returns the primary path for display or creation.
-func FirstExisting(primary, legacy string) (string, error) {
-	for _, path := range []string{primary, legacy} {
-		if exists, err := Exists(path); exists || err != nil {
-			return path, err
-		}
-	}
-	return primary, nil
 }
 
 func Exists(path string) (bool, error) {

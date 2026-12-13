@@ -1,17 +1,29 @@
 name: release
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
   release:
     types: [published]
   workflow_dispatch:
     inputs:
-      version:
-        description: "Version tag (e.g. v0.2.0)"
+      tag:
+        description: "Tag of an existing GitHub Release (e.g. v0.1.0)"
         required: true
         type: string
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+
+concurrency:
+  group: release-assets-${{ inputs.tag || github.event.release.tag_name }}
+  cancel-in-progress: false
 
 jobs:
   test:
@@ -23,14 +35,21 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
 
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
 
-      - name: Test
-        run: go test ./...
+      - name: Test on Windows
+        if: runner.os == 'Windows'
+        run: .\run.bat test
+
+      - name: Test on Linux or macOS
+        if: runner.os != 'Windows'
+        run: bash ./run.sh test
 
   build:
     needs: test
@@ -39,6 +58,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -46,11 +67,9 @@ jobs:
           go-version-file: go.mod
 
       - name: Build
-        env:
-          VERSION: ${{ github.event.inputs.version || github.ref_name }}
-          LDFLAGS: -s -w -X main.version=${{ github.event.inputs.version || github.ref_name }}
         run: |
           mkdir -p bin
+          LDFLAGS="-s -w -X main.version=${RELEASE_TAG#v}"
 
           GOOS=linux   GOARCH=amd64 go build -ldflags "${LDFLAGS}" -o bin/tavi-linux-amd64   .
           GOOS=linux   GOARCH=arm64 go build -ldflags "${LDFLAGS}" -o bin/tavi-linux-arm64   .
@@ -61,7 +80,7 @@ jobs:
 
       - name: Generate checksums
         working-directory: bin
-        run: sha256sum * > checksums.txt
+        run: sha256sum tavi-* > checksums.txt
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -76,9 +95,6 @@ jobs:
       contents: write
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
@@ -88,6 +104,5 @@ jobs:
       - name: Upload Release Assets
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          VERSION="${{ github.event.inputs.version || github.ref_name }}"
-          gh release upload "$VERSION" bin/* --clobber
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$RELEASE_TAG" bin/* --clobber

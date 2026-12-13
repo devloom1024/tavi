@@ -18,7 +18,7 @@ macOS 和 Linux
 bash ./run.sh install
 ```
 
-`install` 会先构建，再创建安装目录并复制可执行文件。Windows 默认目录为 `%LOCALAPPDATA%\Tavi\bin`，macOS 和 Linux 默认为 `~/.local/bin`。
+`install` 会先构建，再创建安装目录并复制可执行文件。默认目录为 `~/.local/bin`，Windows 对应 `%USERPROFILE%\.local\bin`。配置位置见[配置指南](configuration.md#配置文件)。
 
 如果终端找不到 `tavi`，或者解析到了旧版本，按脚本提示把安装目录放到 `PATH` 的前面。运行 `tavi --help` 查看命令列表，运行 `tavi version` 确认版本。PowerShell 可用 `Get-Command tavi` 检查实际使用的路径，Bash 和 Zsh 可用 `command -v tavi`。
 
@@ -43,6 +43,8 @@ bash ./run.sh test
 ```
 
 也可以从仓库根目录直接运行构建产物。Windows 使用 `.\bin\tavi.exe --help`，macOS 和 Linux 使用 `./bin/tavi --help`。
+
+本地和 CI 共用平台测试脚本，每个测试包的超时为 180 秒。Windows 串行测试各包，并使用 Job Object 管理本轮进程树。测试入口退出时，Windows 会回收仍在运行的子进程。编写集成测试时，在 worker 启动成功后立即注册清理，并通过明确的测试子进程入口调用 worker。
 
 ## 命令与别名
 

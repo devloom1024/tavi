@@ -106,3 +106,15 @@ func runtimeBase() string {
 	}
 	return os.TempDir()
 }
+
+func defaultRuntimeBase() string {
+	dir := os.Getenv("XDG_RUNTIME_DIR")
+	if filepath.IsAbs(dir) {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() && info.Mode().Perm() == 0o700 {
+			if stat, ok := info.Sys().(*syscall.Stat_t); ok && int(stat.Uid) == os.Getuid() {
+				return dir
+			}
+		}
+	}
+	return runtimeBase()
+}

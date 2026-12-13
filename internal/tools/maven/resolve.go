@@ -16,7 +16,7 @@ func Resolve(projectCfg config.ProjectConfig, globalCfg config.GlobalConfig, env
 	resolved.JavaCmdSource = java.Source
 
 	maven, mavenErr := toolchain.ResolveMaven(projectCfg.Maven, toolchain.Global{
-		Defaults: toolchain.Defaults{Maven: globalCfg.Defaults.Maven, MavenHome: globalCfg.Defaults.MavenHome}, Mavens: globalCfg.Mavens,
+		Defaults: toolchain.Defaults{Maven: globalCfg.Defaults.Maven}, Mavens: globalCfg.Mavens,
 	}, env)
 	resolved.MavenSelection = maven
 	resolved.MavenHome, resolved.MavenHomeSource = maven.Home, maven.Source

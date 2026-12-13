@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"tavi/internal/logging"
 )
 
 type Provider struct {
@@ -34,7 +36,7 @@ func NewProvider() (Provider, error) {
 	}
 	dir := os.Getenv("TAVI_MCP_RUNTIME_DIR")
 	if dir == "" {
-		dir = filepath.Join(runtimeBase(), "tavi-mcp-"+digest(home)[:12])
+		dir = filepath.Join(defaultRuntimeBase(), "tavi-mcp-"+digest(home)[:12])
 	}
 	dir, e = filepath.Abs(dir)
 	if e != nil {
@@ -117,7 +119,13 @@ func (p Provider) acquireLocked(startCtx context.Context, r Resolved) (Connectio
 	state := State{ID: randomID(), Key: key, Slot: r.Slot(), Name: r.Name, Project: r.Project, ConfigPath: r.ConfigPath, Cwd: r.Server.Cwd, Transport: transport, IdleTimeout: r.Idle, Endpoint: endpoint(p.Runtime, key), Token: randomID(), Started: time.Now()}
 	command := exec.Command(p.Binary, "__mcp_worker")
 	if len(r.Environment) > 0 {
-		command.Env = r.Environment
+		command.Env = append([]string(nil), r.Environment...)
+	}
+	if requestID := logging.RequestID(startCtx); requestID != "" {
+		if command.Env == nil {
+			command.Env = os.Environ()
+		}
+		command.Env = append(command.Env, "TAVI_REQUEST_ID="+requestID)
 	}
 	configureWorker(command)
 	stdin, e := command.StdinPipe()
@@ -203,6 +211,10 @@ func (r *remote) Call(ctx context.Context, name string, args json.RawMessage) (j
 	return rpc(ctx, r.state, "call", name, args)
 }
 func (r *remote) Close() error { return nil }
+
+func (r *remote) Request(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
+	return rpc(ctx, r.state, "request", method, params)
+}
 
 // Before readiness no application request has been sent. Give the worker a chance
 // to cancel its connection and clean up its owned server before force termination.

@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -63,8 +64,8 @@ func TestConfigMavenReportsSourcesWithoutLaunching(t *testing.T) {
 	}
 	jdkConfig := filepath.Join(cwd, ".java-version")
 	writeTestConfig(t, jdkConfig, "21")
-	legacy := config.LegacyGlobalPath(userDir)
-	writeTestConfig(t, legacy, "[jdks]\n'21'='/missing-jdk'")
+	userToolchain := config.UserPath(userDir, config.ToolchainFile)
+	writeTestConfig(t, userToolchain, "[jdks]\n'21'='/missing-jdk'")
 	mavenFile := config.ProjectPath(moduleDir)
 	writeTestConfig(t, mavenFile, "settings = './settings.xml'")
 	writeTestConfig(t, filepath.Join(cwd, ".mvn", "jvm.config"), "-Dpassword=hidden-value\n\n-Xmx1g\n")
@@ -75,7 +76,7 @@ func TestConfigMavenReportsSourcesWithoutLaunching(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		jdkConfig, legacy, "legacy fallback", "jdks.21", "M2_HOME",
+		jdkConfig, userToolchain, "jdks.21", "M2_HOME",
 		mavenFile, filepath.Join(moduleDir, "settings.xml"),
 		"TAVI_LOCAL_REPO", filepath.Join(cwd, "repo"), "JVM argument count  2",
 	} {
@@ -101,7 +102,7 @@ func TestConfigOverviewContinuesAfterMalformedConfig(t *testing.T) {
 	t.Setenv("TAVI_MCP_CONFIG", "")
 	t.Setenv("TAVI_LANG", "en")
 	writeTestConfig(t, config.ProjectPath(projectDir), "invalid = [")
-	writeTestConfig(t, config.Path(userDir, config.ToolchainFile), "")
+	writeTestConfig(t, config.UserPath(userDir, config.ToolchainFile), "")
 	var out, diag bytes.Buffer
 	err := Execute(context.Background(), []string{"config"}, nil, &out, &diag)
 	if err == nil || !strings.Contains(diag.String(), strconv.Quote(config.ProjectPath(projectDir))) {
@@ -132,5 +133,37 @@ func TestConfigMCPUsesExplicitConfigWithoutExposingSecrets(t *testing.T) {
 		if strings.Contains(out.String()+diag.String(), secret) {
 			t.Errorf("configuration output contains %q", secret)
 		}
+	}
+}
+
+func TestMCPDiscoveryWithoutConfig(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "user"))
+	t.Setenv("XDG_CONFIG_DIRS", filepath.Join(dir, "system"))
+	t.Setenv("TAVI_MCP_CONFIG", "")
+	t.Setenv("TAVI_MCP_RUNTIME_DIR", filepath.Join(dir, "runtime"))
+	t.Setenv("TAVI_LOG_ENABLED", "false")
+	var out, diag bytes.Buffer
+	if err := Execute(context.Background(), []string{"mcp", "--json"}, nil, &out, &diag); err != nil {
+		t.Fatalf("MCP discovery: %v (%s)", err, &diag)
+	}
+	var got struct {
+		Servers []json.RawMessage `json:"servers"`
+		Errors  []json.RawMessage `json:"errors"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil || got.Servers == nil || got.Errors == nil || len(got.Servers)+len(got.Errors) != 0 {
+		t.Fatalf("expected empty discovery, got %s (%v)", &out, err)
+	}
+	path := config.UserPath(dir, config.MCPFile)
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatalf("discovery should leave the config absent, stat error = %v", err)
+	}
+	t.Setenv("TAVI_MCP_CONFIG", path)
+	err := Execute(context.Background(), []string{"mcp", "--json"}, nil, &out, &diag)
+	if err == nil || !strings.Contains(err.Error(), "CONFIG_NOT_FOUND") {
+		t.Fatalf("missing explicitly configured file: %v", err)
 	}
 }

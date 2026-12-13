@@ -15,7 +15,7 @@ tavi open config idea --exe 'D:\apps\IDEA\bin\idea64.exe'
 Tavi 按以下顺序查找编辑器。
 
 1. `--exe` 指定的可执行文件。Windows 使用 `.exe`，macOS 和 Linux 可使用可执行启动脚本。指定的文件无效时，命令会直接报错。
-2. 用户配置 `~/.tavi/configs/config.open.toml` 中保存的绝对路径。路径失效时，命令会提示并继续查找。
+2. 用户配置或系统默认配置中的绝对路径，文件名称为 `config.open.toml`。查找位置见[配置文件](configuration.md#配置文件)。路径失效时，命令会提示并继续查找。
 3. 自动发现。依次检查 `PATH`、Windows 安装注册表以及常见安装目录。Windows 上，`code.cmd` 用于定位同一安装目录中的 `Code.exe`。常见目录包括 Windows 的 Program Files 和 `%LOCALAPPDATA%\Programs`、macOS 的 `~/Applications` 和 `/Applications`，以及 Linux 的系统命令目录、Snap、部分 `/opt` 安装和 JetBrains Toolbox 默认脚本目录。
 
 `tavi open config <vscode|idea>` 保存自动发现的启动器。加上 `--exe` 可保存自定义安装，后续打开目录无需再次传入路径。Linux 手动解压的 IntelliJ IDEA 通常使用安装目录下的 `bin/idea.sh`，macOS 可指定应用包内的 `Contents/MacOS/idea`。普通启动只读取配置。要恢复自动发现，可删除配置文件中对应的 `vscode` 或 `idea` 字段。

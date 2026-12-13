@@ -2,6 +2,8 @@
 
 ## 1. 范围与架构
 
+工具目录缓存、渐进式加载和技能发布的增量设计见 [MCP 服务、渐进式工具发现与 Skills over MCP](mcp-progressive-loading-and-skills.md)。
+
 tavi 通过 `cmd/mcp.NewCommand` 提供发现、详情、搜索、工具调用和 worker 状态管理，命令组挂载到统一的 tavi 命令树，继承上下文与标准流；CLI 边界统一保留 MCP 的 JSON 诊断和退出码。该命令组不加载 Java 工具链。`internal/mcpclient` 使用官方 Go MCP SDK v1.8.0，最低 Go 版本为 1.25。
 
 ```mermaid
@@ -23,6 +25,7 @@ MCP 不使用 Maven 的配置解析或 `Prepare -> exec.Cmd` 执行接口，也�
 | --- | --- |
 | config.go | JSON 文件选择、项目边界、环境替换、工具过滤与连接身份 |
 | direct.go | SDK 接入、分页、工具调用和完整结果编码 |
+| request.go | MCP 请求分派、标准 SDK 方法和扩展请求 |
 | provider.go | 直连/worker 获取、创建、复用和失效 |
 | management.go | 独立的 Inspect/Start/Stop/Restart、实例选择和逐项结果 |
 | worker.go | 后台进程、并发请求、取消与空闲回收 |
@@ -35,7 +38,7 @@ MCP 不使用 Maven 的配置解析或 `Prepare -> exec.Cmd` 执行接口，也�
 
 文件格式、选择优先级、cwd 与输入规则集中维护在 [使用说明](../guides/mcp.md#配置文件)。选择一份文件，不隐式合并；只在访问目标 Server 时展开其配置。Maven 的 TOML 配置不承载 MCP 字段。
 
-worker 身份摘要包括项目、配置文件、Server、有效 cwd、展开后的连接配置、继承及覆盖的环境，以及当前可执行文件版本信息。状态文件不包含展开后的认证信息；worker bootstrap 经继承 stdin 传递，不进入 argv。
+worker 身份摘要包括项目、配置文件、Server、有效 cwd、展开后的连接配置、有效环境指纹，以及当前可执行文件版本信息。其中远程 Streamable HTTP 连接仅对代理与 TLS 证书相关环境变量（如 `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY`、`ALL_PROXY`、`SSL_CERT_FILE`、`SSL_CERT_DIR`、`GODEBUG`）计算环境指纹（URL 与请求头已在展开后直接参与摘要）；本地 stdio 连接保留继承环境，但排除易变的 shell/终端/Agent 会话元数据（如 `_`、`SHLVL`、`OLDPWD`、`PWD`、终端或 Agent 会话标识与 `TAVI_REQUEST_ID`），显式配置在 Server `env` 中的覆盖值仍正常参与身份计算。状态文件不包含展开后的认证信息；worker bootstrap 经继承 stdin 传递，不进入 argv。
 
 界面语言覆盖 `TAVI_LANG` 从自动继承的环境中排除，因此它不进入默认 stdio 子进程环境或连接指纹。显式 Server env 或参数引用仍正常参与身份计算。worker 和 IPC 的消息保持原始形式，由每次 CLI 的 Translator 在文本展示端渲染，JSON 输出不受影响。
 
@@ -53,7 +56,7 @@ worker 只在没有在途请求时判断空闲期限；ping/status 不延长服�
 
 ## 4. IPC 与失败语义
 
-IPC 使用 4 字节大端长度前缀、版本号、随机请求 ID 和随机访问令牌。每个连接一个请求，支持半包、粘包、大响应和并发调用。帧大小限制为 16 MiB。目录和端点仅当前用户可访问。
+IPC 使用 4 字节大端长度前缀、版本号、随机请求 ID 和随机访问令牌。每个连接一个请求，支持半包、粘包、大响应和并发调用。普通帧大小限制为 16 MiB，`request` 响应允许 32 MiB，以容纳 16 MiB 原始文件的 Base64 编码。目录和端点仅当前用户可访问。
 
 CLI 断开会取消对应请求。调用期限、连接期限、worker 启动期限彼此独立。worker 启动前失败可以重新发起新的命令，但工具调用发出后不做自动重放；失联返回结果未知，而非断言工具未执行。
 

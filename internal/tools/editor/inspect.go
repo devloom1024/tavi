@@ -15,11 +15,13 @@ func Inspect(name string, detail bool) (configview.Report, error) {
 		}
 		names = []string{canonical}
 	}
-	path := userSettingsPath()
-	report.File("User editor config", path, "", false)
+	path, err := userSettingsPath()
+	report.File("User editor config", path, "")
+	if err != nil {
+		return report, err
+	}
 	var cfg settings
 	if path != "" {
-		var err error
 		cfg, err = readSettings(path)
 		if err != nil {
 			return report, err

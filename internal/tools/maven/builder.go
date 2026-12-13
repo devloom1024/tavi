@@ -1,6 +1,7 @@
 package maven
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,6 +10,10 @@ import (
 )
 
 func BuildCommand(cfg Config, mavenArgs []string) (*exec.Cmd, error) {
+	return BuildCommandContext(context.Background(), cfg, mavenArgs)
+}
+
+func BuildCommandContext(ctx context.Context, cfg Config, mavenArgs []string) (*exec.Cmd, error) {
 	classworldsJar, err := findClassworldsJar(cfg.MavenHome)
 	if err != nil {
 		return nil, err
@@ -39,7 +44,7 @@ func BuildCommand(cfg Config, mavenArgs []string) (*exec.Cmd, error) {
 	}
 	args = append(args, mavenArgs...)
 
-	cmd := exec.Command(cfg.JavaCmd, args...)
+	cmd := exec.CommandContext(ctx, cfg.JavaCmd, args...)
 	cmd.Dir = cfg.ProjectDir
 	return cmd, nil
 }

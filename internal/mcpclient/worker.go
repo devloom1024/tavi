@@ -215,6 +215,8 @@ func RunWorker(reader io.Reader) error {
 			switch req.Method {
 			case "list":
 				result, err = conn.List(requestCtx)
+			case "request":
+				result, err = conn.Request(requestCtx, req.Tool, req.Args)
 			case "call":
 				var args json.RawMessage
 				args, err = ParseArguments(bytesReader(req.Args))
@@ -235,7 +237,7 @@ func RunWorker(reader io.Reader) error {
 					response.Error = failure("WORKER_ERROR", "worker operation failed", 3)
 				}
 			}
-			if e := writeFrame(client, response); e != nil {
+			if e := writeFrameLimit(client, response, workerResponseLimit(req.Method)); e != nil {
 				return
 			}
 		}(client)

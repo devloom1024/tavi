@@ -15,6 +15,8 @@ import (
 
 func toolchainTestDeps(t *testing.T) (string, string) {
 	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_DIRS", t.TempDir())
 	original := deps
 	t.Cleanup(func() { deps = original })
 	home := t.TempDir()
@@ -41,7 +43,7 @@ func writeTestConfig(t *testing.T, path, content string) {
 
 func TestToolchainInfoUsesSharedConfigWithoutMavenSettings(t *testing.T) {
 	project, home := toolchainTestDeps(t)
-	writeTestConfig(t, config.Path(home, config.ToolchainFile), "[defaults]\njdk='17'\nmaven='3.9'\n[jdks]\n'17'='/jdk17'\n'21'='/jdk21'\n[mavens]\n'3.9'='/maven39'")
+	writeTestConfig(t, config.UserPath(home, config.ToolchainFile), "[defaults]\njdk='17'\nmaven='3.9'\n[jdks]\n'17'='/jdk17'\n'21'='/jdk21'\n[mavens]\n'3.9'='/maven39'")
 	writeTestConfig(t, config.Path(project, config.ToolchainFile), "jdk='21'")
 	writeTestConfig(t, config.ProjectPath(project), "invalid = [")
 	writeTestConfig(t, config.GlobalPath(home), "also = [")
@@ -72,9 +74,9 @@ func TestToolchainInfoUsesSharedConfigWithoutMavenSettings(t *testing.T) {
 	}
 }
 
-func TestToolchainInfoDetectsJDKAndReportsLegacySource(t *testing.T) {
+func TestToolchainInfoDetectsJDKAndReportsUserSource(t *testing.T) {
 	project, home := toolchainTestDeps(t)
-	writeTestConfig(t, config.LegacyGlobalPath(home), "[defaults]\nmaven_home='/maven'\n[jdks]\n'21'='/jdk21'")
+	writeTestConfig(t, config.UserPath(home, config.ToolchainFile), "[jdks]\n'21'='/jdk21'")
 	deps.detectJDKVersion = func(string) string { return "21" }
 	var out bytes.Buffer
 	c := NewRootCmd()
@@ -83,7 +85,7 @@ func TestToolchainInfoDetectsJDKAndReportsLegacySource(t *testing.T) {
 	if err := c.Execute(); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "[detected]") || !strings.Contains(out.String(), config.LegacyGlobalPath(home)) {
+	if !strings.Contains(out.String(), "[detected]") || !strings.Contains(out.String(), config.UserPath(home, config.ToolchainFile)) {
 		t.Fatal(out.String())
 	}
 	if _, err := os.Stat(config.Path(project, config.ToolchainFile)); !os.IsNotExist(err) {
@@ -99,17 +101,18 @@ func TestToolchainInitWritesOnlySharedSelection(t *testing.T) {
 		var out bytes.Buffer
 		c.SetOut(&out)
 		args := []string{"toolchain", "init"}
-		dir := project
+		path := config.Path(project, config.ToolchainFile)
+		mavenPath := config.ProjectPath(project)
 		if global {
 			args = append(args, "--global")
-			dir = home
+			path = config.UserPath(home, config.ToolchainFile)
+			mavenPath = config.GlobalPath(home)
 			c.SetIn(strings.NewReader("21\n/jdk21\n3.9\n/maven39\n"))
 		}
 		c.SetArgs(args)
 		if err := c.Execute(); err != nil {
 			t.Fatal(err)
 		}
-		path := config.Path(dir, config.ToolchainFile)
 		data, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
@@ -117,7 +120,7 @@ func TestToolchainInitWritesOnlySharedSelection(t *testing.T) {
 		if !strings.Contains(string(data), "21") || !strings.Contains(string(data), "3.9") || strings.Contains(string(data), "settings") || strings.Contains(string(data), "maven_home") {
 			t.Fatal(string(data))
 		}
-		if _, err = os.Stat(config.Path(dir, config.MavenFile)); !os.IsNotExist(err) {
+		if _, err = os.Stat(mavenPath); !os.IsNotExist(err) {
 			t.Fatal("init wrote Maven settings")
 		}
 		if !strings.Contains(out.String(), path) {
@@ -131,16 +134,13 @@ func TestToolchainInitWritesOnlySharedSelection(t *testing.T) {
 }
 
 func TestToolchainInitProtectsExistingSelectionBeforePrompt(t *testing.T) {
-	for _, name := range []string{"new", "legacy project", "legacy user"} {
+	for _, name := range []string{"project", "user"} {
 		t.Run(name, func(t *testing.T) {
 			project, home := toolchainTestDeps(t)
 			args := []string{"toolchain", "init"}
 			path, content := config.Path(project, config.ToolchainFile), "jdk='17'"
-			if name == "legacy project" {
-				path = config.LegacyProjectPath(project)
-			}
-			if name == "legacy user" {
-				path = config.LegacyGlobalPath(home)
+			if name == "user" {
+				path = config.UserPath(home, config.ToolchainFile)
 				content = "[defaults]\njdk='17'"
 				args = append(args, "--global")
 			}
@@ -182,7 +182,7 @@ func TestToolchainInitAllowsSeparateMavenSettings(t *testing.T) {
 func TestMavenComposesSharedSelectionAndExecutionSettings(t *testing.T) {
 	project, home := toolchainTestDeps(t)
 	deps.resolve = maven.Resolve
-	writeTestConfig(t, config.Path(home, config.ToolchainFile), "[defaults]\njdk='21'\nmaven='3.9'\n[jdks]\n'21'='/jdk21'\n[mavens]\n'3.9'='/maven39'")
+	writeTestConfig(t, config.UserPath(home, config.ToolchainFile), "[defaults]\njdk='21'\nmaven='3.9'\n[jdks]\n'21'='/jdk21'\n[mavens]\n'3.9'='/maven39'")
 	writeTestConfig(t, config.Path(project, config.ToolchainFile), "jdk='21'")
 	writeTestConfig(t, config.ProjectPath(project), "jdk='invalid'\nmaven='invalid'\nsettings='./settings.xml'\nlocal_repo='./repo'")
 	_, got, err := resolveCommandConfig()
@@ -208,7 +208,7 @@ func TestToolchainGlobalInitRequiresVersionAndHomePairs(t *testing.T) {
 	if err := c.Execute(); err == nil {
 		t.Fatal("created an unregistered default")
 	}
-	if _, err := os.Stat(config.Path(home, config.ToolchainFile)); !os.IsNotExist(err) {
+	if _, err := os.Stat(config.UserPath(home, config.ToolchainFile)); !os.IsNotExist(err) {
 		t.Fatal("wrote invalid configuration")
 	}
 }

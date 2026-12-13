@@ -2,6 +2,7 @@ package mcpclient
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -20,9 +21,10 @@ import (
 )
 
 const MaxMessage = 16 * 1024 * 1024
-const ClientVersion = "mcp-client-2"
+const ClientVersion = "mcp-client-3"
 
 type ServerConfig struct {
+	Profile       string            `json:"profile,omitempty"`
 	Command       string            `json:"command,omitempty"`
 	Args          []string          `json:"args,omitempty"`
 	Cwd           string            `json:"cwd,omitempty"`
@@ -34,20 +36,23 @@ type ServerConfig struct {
 	IdleTimeout   string            `json:"idleTimeout,omitempty"`
 }
 type Config struct {
-	Servers map[string]json.RawMessage `json:"mcpServers"`
-	Path    string                     `json:"-"`
-	Project string                     `json:"-"`
-	Dir     string                     `json:"-"`
+	Servers  map[string]json.RawMessage `json:"mcpServers"`
+	Profiles map[string]json.RawMessage `json:"mcpServerProfiles"`
+	Path     string                     `json:"-"`
+	Project  string                     `json:"-"`
+	Dir      string                     `json:"-"`
 
 	projectConfigDir string
 }
 type Resolved struct {
-	Name        string        `json:"name"`
-	ConfigPath  string        `json:"configPath"`
-	Project     string        `json:"project"`
-	Server      ServerConfig  `json:"server"`
-	Environment []string      `json:"environment,omitempty"`
-	Idle        time.Duration `json:"idle"`
+	Name          string        `json:"name"`
+	ConfigPath    string        `json:"configPath"`
+	Project       string        `json:"project"`
+	Server        ServerConfig  `json:"server"`
+	Environment   []string      `json:"environment,omitempty"`
+	Idle          time.Duration `json:"idle"`
+	CatalogDir    string        `json:"catalogDir,omitempty"`
+	SkillRevision string        `json:"skillRevision,omitempty"`
 }
 
 var variable = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
@@ -64,8 +69,7 @@ func LoadConfig(explicit, dir, home string) (*Config, error) {
 }
 
 type configFile struct {
-	path, source    string
-	legacy, missing bool
+	path, source string
 }
 
 func loadConfig(explicit, dir, home string) (*Config, configFile, error) {
@@ -84,7 +88,7 @@ func loadConfig(explicit, dir, home string) (*Config, configFile, error) {
 	}
 	automatic := file.path == ""
 	if automatic {
-		file, err = defaultConfigPath(dir, project, home)
+		file, err = defaultConfigPath(dir, home)
 		if err != nil {
 			return nil, file, failure("CONFIG_PATH", err.Error(), 2)
 		}
@@ -98,8 +102,9 @@ func loadConfig(explicit, dir, home string) (*Config, configFile, error) {
 	data, err := os.ReadFile(selected)
 	if err != nil {
 		if automatic && os.IsNotExist(err) {
-			exists, statErr := config.Exists(selected)
-			file.missing = !exists && statErr == nil
+			if exists, statErr := config.Exists(selected); !exists && statErr == nil {
+				return &Config{Path: selected, Project: project, Dir: dir}, file, nil
+			}
 		}
 		return nil, file, failure("CONFIG_NOT_FOUND", fmt.Sprintf("cannot read configuration: %s", selected), 2)
 	}
@@ -107,8 +112,8 @@ func loadConfig(explicit, dir, home string) (*Config, configFile, error) {
 		return nil, file, failure("CONFIG_TOO_LARGE", fmt.Sprintf("configuration %q exceeds 16 MiB", selected), 2)
 	}
 	var cfg Config
-	if err = json.Unmarshal(bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf}), &cfg); err != nil || cfg.Servers == nil {
-		return nil, file, failure("CONFIG_INVALID", fmt.Sprintf("configuration %q: expected JSON object with mcpServers object", selected), 2)
+	if err = json.Unmarshal(bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf}), &cfg); err != nil || (cfg.Servers == nil && cfg.Profiles == nil) {
+		return nil, file, failure("CONFIG_INVALID", fmt.Sprintf("configuration %q: expected JSON object with mcpServers or mcpServerProfiles", selected), 2)
 	}
 	cfg.Path, err = filepath.EvalSymlinks(selected)
 	if err != nil {
@@ -126,22 +131,12 @@ func loadConfig(explicit, dir, home string) (*Config, configFile, error) {
 	return &cfg, file, nil
 }
 
-func defaultConfigPath(dir, project, home string) (configFile, error) {
+func defaultConfigPath(dir, home string) (configFile, error) {
 	if path, _, err := config.FindProject(dir, home, config.MCPFile); path != "" || err != nil {
 		return configFile{path: path, source: "project"}, err
 	}
-	for p := dir; ; p = filepath.Dir(p) {
-		path := filepath.Join(p, "mcp_servers.json")
-		if exists, err := config.Exists(path); exists || err != nil {
-			return configFile{path: path, source: "project", legacy: true}, err
-		}
-		if p == project {
-			break
-		}
-	}
-	primary := config.Path(home, config.MCPFile)
-	path, err := config.FirstExisting(primary, filepath.Join(home, ".tavi", "mcp_servers.json"))
-	return configFile{path: path, source: "user", legacy: path != primary}, err
+	path, err := config.UserConfig(home, config.MCPFile)
+	return configFile{path: path, source: "user"}, err
 }
 func (c *Config) Names() []string {
 	names := make([]string, 0, len(c.Servers))
@@ -209,8 +204,34 @@ func (c *Config) Resolve(name string) (Resolved, error) {
 			}
 		}
 	}
+	var skillRevision string
+	if server.Profile != "" {
+		if server.Command != "" || server.URL != "" || len(server.Args) > 0 || len(server.Env) > 0 || len(server.Headers) > 0 {
+			return Resolved{}, failure("CONFIG_INVALID", "a profile reference cannot specify command, url, args, env or headers: "+name, 2)
+		}
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return Resolved{}, err
+		}
+		library, err := OpenSkillLibrary(c, home)
+		if err != nil {
+			return Resolved{}, err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		profile, sources, err := library.publication(ctx, server.Profile)
+		cancel()
+		if err != nil {
+			return Resolved{}, err
+		}
+		skillRevision = digest([]any{profile, sources})
+		server.Command, err = os.Executable()
+		if err != nil {
+			return Resolved{}, err
+		}
+		server.Args = []string{"mcp-server", "--config", c.Path, "run", "--transport", "stdio", "--", server.Profile}
+	}
 	if (server.Command == "") == (server.URL == "") {
-		return Resolved{}, failure("CONFIG_INVALID", "server must specify exactly one of command or url: "+name, 2)
+		return Resolved{}, failure("CONFIG_INVALID", "server must specify exactly one of command, url or profile: "+name, 2)
 	}
 	if server.URL != "" {
 		u, e := url.Parse(server.URL)
@@ -247,8 +268,8 @@ func (c *Config) Resolve(name string) (Resolved, error) {
 		}
 	}
 	env := map[string]string{}
-	// HTTP proxy and certificate settings also affect a remote connection.
-	// Fingerprint the complete inherited snapshot for both transports.
+	// Keep the inherited environment (except TAVI_LANG) for launching the worker
+	// or stdio server; Resolved.Key narrows what participates in identity.
 	for _, entry := range os.Environ() {
 		key, value, ok := strings.Cut(entry, "=")
 		if ok && envKey(key) != envKey("TAVI_LANG") {
@@ -267,7 +288,7 @@ func (c *Config) Resolve(name string) (Resolved, error) {
 		environment = append(environment, k+"="+v)
 	}
 	sort.Strings(environment)
-	return Resolved{Name: name, ConfigPath: c.Path, Project: c.Project, Server: server, Environment: environment, Idle: idle}, nil
+	return Resolved{Name: name, ConfigPath: c.Path, Project: c.Project, Server: server, Environment: environment, Idle: idle, CatalogDir: hostCatalogDir(), SkillRevision: skillRevision}, nil
 }
 func validatePatterns(lists ...[]string) error {
 	for _, list := range lists {
@@ -324,7 +345,65 @@ func (r Resolved) Key(binary string) string {
 	if s, e := os.Stat(binary); e == nil {
 		stamp = fmt.Sprintf("%d/%d", s.Size(), s.ModTime().UnixNano())
 	}
-	return digest([]any{ClientVersion, binary, stamp, r})
+	normalized := r
+	normalized.Environment = r.fingerprintEnvironment()
+	return digest([]any{ClientVersion, binary, stamp, normalized})
+}
+
+func (r Resolved) fingerprintEnvironment() []string {
+	if len(r.Environment) == 0 {
+		return nil
+	}
+	env := make([]string, 0, len(r.Environment))
+	if r.Server.URL != "" {
+		// Remote HTTP connections only depend on transport proxy/TLS settings
+		// from the inherited environment; URL and headers are already expanded.
+		for _, entry := range r.Environment {
+			key, _, ok := strings.Cut(entry, "=")
+			if ok && isHTTPTransportEnv(key) {
+				env = append(env, entry)
+			}
+		}
+		sort.Strings(env)
+		return env
+	}
+	// Stdio servers inherit the environment, so keep all variables except
+	// volatile shell, terminal, and per-invocation agent bookkeeping metadata.
+	// Any explicit override in Server.Env is already hashed in r.Server.
+	for _, entry := range r.Environment {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok || isVolatileEnv(key) {
+			continue
+		}
+		env = append(env, entry)
+	}
+	sort.Strings(env)
+	return env
+}
+
+func isHTTPTransportEnv(key string) bool {
+	switch strings.ToUpper(key) {
+	case "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+		"SSL_CERT_FILE", "SSL_CERT_DIR", "GODEBUG":
+		return true
+	default:
+		return false
+	}
+}
+
+func isVolatileEnv(key string) bool {
+	switch strings.ToUpper(key) {
+	case "_", "SHLVL", "OLDPWD", "PWD",
+		"TAVI_LANG", "TAVI_REQUEST_ID",
+		"TERM_SESSION_ID", "ITERM_SESSION_ID", "WT_SESSION", "TMUX_PANE", "WINDOWID", "KONSOLE_DBUS_SESSION",
+		"ANTIGRAVITY_SOURCE_METADATA", "ANTIGRAVITY_TRAJECTORY_ID", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_CSRF_TOKEN",
+		"KETTU_MCP_SESSION",
+		"CODEX_THREAD_ID", "CODEX_TURN_ID",
+		"CLAUDE_SESSION_ID", "CURSOR_TRACE_ID":
+		return true
+	default:
+		return false
+	}
 }
 func ParseArguments(reader io.Reader) (json.RawMessage, error) {
 	data, err := io.ReadAll(io.LimitReader(reader, MaxMessage+1))

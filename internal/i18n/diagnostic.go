@@ -22,7 +22,7 @@ var diagnosticPatterns = []struct {
 	{regexp.MustCompile(`^invalid argument (.+) for (.+) flag: ([\s\S]*)$`), "invalid argument %s for %s flag: %s"},
 	{regexp.MustCompile(`^cannot read configuration: (.+)$`), "cannot read configuration: %s"},
 	{regexp.MustCompile(`^invalid server configuration: (.+)$`), "invalid server configuration: %s"},
-	{regexp.MustCompile(`^server must specify exactly one of command or url: (.+)$`), "server must specify exactly one of command or url: %s"},
+	{regexp.MustCompile(`^server must specify exactly one of command, url or profile: (.+)$`), "server must specify exactly one of command, url or profile: %s"},
 	{regexp.MustCompile(`^missing environment variable (.+) for (.+)$`), "missing environment variable %s for %s"},
 	{regexp.MustCompile(`^unknown server ("(?:[^"\\]|\\.)*"); available: ([\s\S]*)$`), "unknown server %s; available: %s"},
 	{regexp.MustCompile(`^configuration ("(?:[^"\\]|\\.)*") exceeds 16 MiB$`), "configuration %s exceeds 16 MiB"},

@@ -7,16 +7,52 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"tavi/cmd"
+	"tavi/internal/javarun"
+	"tavi/internal/logging"
 	"tavi/internal/mcpclient"
 )
 
 var version = "dev"
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == javarun.ClasspathWorker {
+		if err := javarun.ExportMavenClasspath(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "__mcp_worker" {
-		if err := mcpclient.RunWorker(os.Stdin); err != nil {
+		started := time.Now()
+		var logger *logging.Logger
+		if home, err := os.UserHomeDir(); err == nil {
+			loaded, loadErr := logging.Load(home)
+			if loadErr == nil {
+				logger, _ = logging.Open(home, loaded.Config, "mcp-worker", "__mcp_worker", os.Getenv("TAVI_REQUEST_ID"))
+			}
+		}
+		if logger != nil {
+			logger.Event(context.Background(), "info", "process.started", "MCP worker started", "started", nil)
+			defer logger.Close()
+		}
+		err := mcpclient.RunWorker(os.Stdin)
+		if logger != nil {
+			status := "success"
+			level := "info"
+			if err != nil {
+				status = "failed"
+				level = "error"
+			}
+			attrs := map[string]any{"duration_ms": time.Since(started).Milliseconds()}
+			if err != nil {
+				attrs["error"] = logging.ErrorDetails(err)
+			}
+			logger.Event(context.Background(), level, "process.finished", "MCP worker finished", status, attrs)
+		}
+		if err != nil {
 			os.Exit(exitCodeForError(err))
 		}
 		return

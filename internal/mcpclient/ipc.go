@@ -66,13 +66,26 @@ func randomID() string {
 	}
 	return hex.EncodeToString(b[:])
 }
+
+const maxSkillTransportMessage = 2 * MaxMessage
+
+func workerResponseLimit(method string) int {
+	if method == "request" {
+		return maxSkillTransportMessage
+	}
+	return MaxMessage
+}
+
 func writeFrame(w io.Writer, v any) error {
+	return writeFrameLimit(w, v, MaxMessage)
+}
+func writeFrameLimit(w io.Writer, v any, limit int) error {
 	data, e := json.Marshal(v)
 	if e != nil {
 		return e
 	}
-	if len(data) > MaxMessage {
-		return fmt.Errorf("IPC message exceeds 16 MiB")
+	if len(data) > limit {
+		return fmt.Errorf("IPC message exceeds %d MiB", limit/(1024*1024))
 	}
 	var size [4]byte
 	binary.BigEndian.PutUint32(size[:], uint32(len(data)))
@@ -91,12 +104,15 @@ func writeFrame(w io.Writer, v any) error {
 	return nil
 }
 func readFrame(r io.Reader, v any) error {
+	return readFrameLimit(r, v, MaxMessage)
+}
+func readFrameLimit(r io.Reader, v any, limit int) error {
 	var size [4]byte
 	if _, e := io.ReadFull(r, size[:]); e != nil {
 		return e
 	}
 	n := binary.BigEndian.Uint32(size[:])
-	if n == 0 || n > MaxMessage {
+	if n == 0 || n > uint32(limit) {
 		return fmt.Errorf("invalid IPC frame length")
 	}
 	data := make([]byte, n)
@@ -121,13 +137,17 @@ func rpc(ctx context.Context, state State, method, tool string, args json.RawMes
 		timeout = time.Until(d)
 		conn.SetDeadline(d)
 	}
+	operation := method
+	if method == "request" && tool == "tools/call" {
+		operation = "call"
+	}
 	request := wireRequest{Version: wireVersion, ID: randomID(), Token: state.Token, Method: method, Tool: tool, Args: args, Timeout: timeout}
 	if err = writeFrame(conn, request); err != nil {
-		return nil, rpcFailure(ctx, method, err)
+		return nil, rpcFailure(ctx, operation, err)
 	}
 	var response wireResponse
-	if err = readFrame(conn, &response); err != nil {
-		return nil, rpcFailure(ctx, method, err)
+	if err = readFrameLimit(conn, &response, workerResponseLimit(method)); err != nil {
+		return nil, rpcFailure(ctx, operation, err)
 	}
 	if response.ID != request.ID || response.Version != wireVersion {
 		return nil, failure("IPC_PROTOCOL_ERROR", "invalid worker response", 3)
@@ -193,7 +213,11 @@ func saveState(dir string, s State) error {
 	return os.Rename(temp, statePath(dir, s.Key))
 }
 func withLock(ctx context.Context, path string) (func(), error) {
-	f, e := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	return withFileLock(ctx, path, os.O_CREATE|os.O_RDWR)
+}
+
+func withFileLock(ctx context.Context, path string, flags int) (func(), error) {
+	f, e := os.OpenFile(path, flags, 0600)
 	if e != nil {
 		return nil, e
 	}

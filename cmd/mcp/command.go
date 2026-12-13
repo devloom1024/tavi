@@ -33,6 +33,7 @@ type serverView struct {
 	Transport    string    `json:"transport"`
 	Tools        []summary `json:"tools"`
 	Instructions string    `json:"instructions,omitempty"`
+	Catalog      string    `json:"catalog,omitempty"`
 }
 type summary struct {
 	Name        string `json:"name"`
@@ -83,12 +84,22 @@ func NewCommand() *cobra.Command {
 		}
 		return nil
 	}
-	discover := func(cmd *cobra.Command, args []string) error { return o.discover(cmd, args, "") }
+	discover := func(cmd *cobra.Command, args []string) error { return o.discover(cmd, args, "", false) }
 	root.RunE = discover
 	info := &cobra.Command{Use: "info [server] [tool]", Short: "List tools or inspect a tool schema", Args: count(0, 2), RunE: discover}
-	grep := &cobra.Command{Use: "grep <pattern>", Short: "Search server/tool names (* and ?)", Args: count(1, 1), RunE: func(c *cobra.Command, a []string) error { return o.discover(c, nil, a[0]) }}
+	var grepServer string
+	var cached bool
+	grep := &cobra.Command{Use: "grep <pattern>", Short: "Search server/tool names (* and ?)", Args: count(1, 1), RunE: func(c *cobra.Command, a []string) error {
+		var servers []string
+		if grepServer != "" {
+			servers = []string{grepServer}
+		}
+		return o.discover(c, servers, a[0], cached)
+	}}
+	grep.Flags().StringVar(&grepServer, "server", "", "Search only the selected server")
+	grep.Flags().BoolVar(&cached, "cached", false, "Read local tool catalogs without connecting")
 	var argsFile string
-	call := &cobra.Command{Use: "call <server> <tool> [json]", Short: "Call a tool; output the complete MCP result as JSON", Args: count(2, 3), RunE: func(c *cobra.Command, a []string) error {
+	request := &cobra.Command{Use: "request <server> <method> [json]", Short: "Send an MCP request; output the result as JSON", Args: count(2, 3), RunE: func(c *cobra.Command, a []string) error {
 		if len(a) == 3 && argsFile != "" {
 			return invalid("inline JSON and --args-file are mutually exclusive")
 		}
@@ -139,7 +150,7 @@ func NewCommand() *cobra.Command {
 		defer connection.Close()
 		requestCtx, finish := context.WithTimeout(c.Context(), o.timeout)
 		defer finish()
-		result, e := connection.Call(requestCtx, a[1], parsed.data)
+		result, e := connection.Request(requestCtx, a[1], parsed.data)
 		if len(result) > 0 {
 			if outputErr := writeJSON(c.OutOrStdout(), result); outputErr != nil {
 				return outputErr
@@ -147,8 +158,8 @@ func NewCommand() *cobra.Command {
 		}
 		return e
 	}}
-	call.Flags().StringVar(&argsFile, "args-file", "", "Read JSON arguments from a file")
-	root.AddCommand(info, grep, call)
+	request.Flags().StringVar(&argsFile, "args-file", "", "Read JSON arguments from a file")
+	root.AddCommand(info, grep, request)
 	addManagement(root, &o)
 	root.CompletionOptions.DisableDefaultCmd = true
 	return root
@@ -159,13 +170,17 @@ func FormatError(cmd *cobra.Command, err error) error {
 	if err == nil {
 		return nil
 	}
-	for cmd != nil && (cmd.Name() != "mcp" || cmd.Parent() != cmd.Root()) {
+	selected := cmd
+	for cmd != nil && ((cmd.Name() != "mcp" && cmd.Name() != "mcp-server") || cmd.Parent() != cmd.Root()) {
 		cmd = cmd.Parent()
 	}
 	if cmd == nil {
 		return err
 	}
 	jsonOutput, _ := cmd.PersistentFlags().GetBool("json")
+	if cmd.Name() == "mcp-server" {
+		jsonOutput, _ = selected.Flags().GetBool("json")
+	}
 	var typed *mcpclient.Error
 	if !errors.As(err, &typed) {
 		if cmd.Root().Context().Err() != nil {
@@ -195,16 +210,20 @@ func (e jsonDiagnostic) Error() string     { data, _ := json.Marshal(e.error); r
 func (e jsonDiagnostic) ExitCode() int     { return e.error.Exit }
 func (e jsonDiagnostic) PreserveLanguage() {}
 
-func (o options) load() (*mcpclient.Config, mcpclient.Provider, error) {
+func (o options) loadConfig() (*mcpclient.Config, error) {
 	dir, e := os.Getwd()
 	if e != nil {
-		return nil, mcpclient.Provider{}, e
+		return nil, e
 	}
 	home, e := os.UserHomeDir()
 	if e != nil {
-		return nil, mcpclient.Provider{}, e
+		return nil, e
 	}
-	cfg, e := mcpclient.LoadConfig(o.config, dir, home)
+	return mcpclient.LoadConfig(o.config, dir, home)
+}
+
+func (o options) load() (*mcpclient.Config, mcpclient.Provider, error) {
+	cfg, e := o.loadConfig()
 	if e != nil {
 		return nil, mcpclient.Provider{}, e
 	}
@@ -221,8 +240,16 @@ func (o options) resolve(c *mcpclient.Config, name string) (mcpclient.Resolved, 
 	}
 	return r, e
 }
-func (o options) discover(cmd *cobra.Command, args []string, pattern string) error {
-	cfg, p, e := o.load()
+func (o options) discover(cmd *cobra.Command, args []string, pattern string, cached bool) error {
+	var cfg *mcpclient.Config
+	var p mcpclient.Provider
+	var e error
+	if cached {
+		cfg, e = o.loadConfig()
+		p.Binary, _ = os.Executable()
+	} else {
+		cfg, p, e = o.load()
+	}
 	if e != nil {
 		return e
 	}
@@ -235,24 +262,20 @@ func (o options) discover(cmd *cobra.Command, args []string, pattern string) err
 		if e != nil {
 			return e
 		}
-		conn, e := p.Acquire(cmd.Context(), r)
-		if e != nil {
-			return e
-		}
-		defer conn.Close()
-		ctx, cancel := context.WithTimeout(cmd.Context(), o.timeout)
-		defer cancel()
-		list, e := conn.List(ctx)
-		if e != nil {
-			return e
-		}
-		for _, tool := range list.Tools {
-			if tool.Name == args[1] {
-				return writeJSON(cmd.OutOrStdout(), struct {
-					Server string          `json:"server"`
-					Tool   json.RawMessage `json:"tool"`
-				}{args[0], tool.Definition})
+		list, _ := mcpclient.CachedTools(r, p.Binary)
+		tool, found := list.Find(args[1])
+		if !found {
+			list, e = o.listTools(cmd.Context(), p, r)
+			if e != nil {
+				return e
 			}
+			tool, found = list.Find(args[1])
+		}
+		if found {
+			return writeJSON(cmd.OutOrStdout(), struct {
+				Server string          `json:"server"`
+				Tool   json.RawMessage `json:"tool"`
+			}{args[0], tool.Definition})
 		}
 		return &mcpclient.Error{Code: "TOOL_NOT_FOUND", Message: "tool is not available in the selected server", Exit: 2}
 	}
@@ -277,20 +300,19 @@ func (o options) discover(cmd *cobra.Command, args []string, pattern string) err
 				if r.Server.URL != "" {
 					view.Transport = "http"
 				}
-				var connection mcpclient.Connection
-				connection, e = p.Acquire(cmd.Context(), r)
+				var list mcpclient.ToolList
+				if cached {
+					list, view.Catalog = mcpclient.CachedTools(r, p.Binary)
+				} else {
+					list, e = o.listTools(cmd.Context(), p, r)
+				}
 				if e == nil {
-					defer connection.Close()
-					ctx, cancel := context.WithTimeout(cmd.Context(), o.timeout)
-					list, err := connection.List(ctx)
-					cancel()
-					e = err
-					if e == nil {
+					if !cached {
 						view.Instructions = list.Instructions
-						for _, tool := range list.Tools {
-							if pattern == "" || mcpclient.Match(pattern, tool.Name) || mcpclient.Match(pattern, name+"/"+tool.Name) {
-								view.Tools = append(view.Tools, summary{tool.Name, tool.Description})
-							}
+					}
+					for _, tool := range list.Tools {
+						if pattern == "" || mcpclient.Match(pattern, tool.Name) || mcpclient.Match(pattern, name+"/"+tool.Name) {
+							view.Tools = append(view.Tools, summary{tool.Name, tool.Description})
 						}
 					}
 				}
@@ -320,6 +342,9 @@ func (o options) discover(cmd *cobra.Command, args []string, pattern string) err
 		}
 	} else {
 		for _, server := range output.Servers {
+			if cached && server.Catalog != "ready" {
+				fmt.Fprintf(cmd.ErrOrStderr(), "%s: tool catalog %s\n", server.Server, server.Catalog)
+			}
 			if pattern == "" {
 				fmt.Fprintln(cmd.OutOrStdout(), server.Server+" ("+server.Transport+")")
 			}
@@ -339,4 +364,15 @@ func (o options) discover(cmd *cobra.Command, args []string, pattern string) err
 		return &mcpclient.Error{Code: "DISCOVERY_INCOMPLETE", Message: "one or more servers could not be inspected", Exit: 3}
 	}
 	return nil
+}
+
+func (o options) listTools(ctx context.Context, p mcpclient.Provider, r mcpclient.Resolved) (mcpclient.ToolList, error) {
+	conn, err := p.Acquire(ctx, r)
+	if err != nil {
+		return mcpclient.ToolList{}, err
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(ctx, o.timeout)
+	defer cancel()
+	return conn.List(ctx)
 }

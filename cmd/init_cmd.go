@@ -20,33 +20,20 @@ func handleInit(cmd *cobra.Command, global bool) error {
 		return err
 	}
 	home := deps.userHomeDir()
-	if global {
-		dir = home
-	} else if config.IsHome(dir, home) {
+	if !global && config.IsHome(dir, home) {
 		return i18n.Errorf("run tavi toolchain init from a project directory or use --global")
 	}
-	if dir == "" {
+	path := config.Path(dir, config.ToolchainFile)
+	if global {
+		path = config.UserPath(home, config.ToolchainFile)
+	}
+	if path == "" || (!global && dir == "") {
 		return i18n.Errorf("configuration directory is unavailable")
 	}
-	path := config.Path(dir, config.ToolchainFile)
 	if exists, err := config.Exists(path); err != nil {
 		return err
 	} else if exists {
 		return i18n.Errorf("configuration already exists: %s", path)
-	}
-	var legacy string
-	if global {
-		legacy, err = config.FirstExisting(config.GlobalPath(home), config.LegacyGlobalPath(home))
-	} else {
-		legacy, _, err = config.MavenProjectPath(dir, home)
-	}
-	if err != nil {
-		return err
-	}
-	if has, err := toolchain.HasLegacySelection(legacy, global); err != nil {
-		return err
-	} else if has {
-		return i18n.Errorf("toolchain configuration already exists in %s; migrate its toolchain fields to %s", legacy, path)
 	}
 	answers, err := deps.promptInit(cmd, global)
 	if err != nil {

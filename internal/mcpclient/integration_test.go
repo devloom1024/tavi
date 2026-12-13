@@ -16,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"tavi/internal/config"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -60,7 +62,23 @@ func appendRecord(path string) {
 }
 func fixture() *mcp.Server {
 	instance := randomID()
-	server := mcp.NewServer(&mcp.Implementation{Name: "tavi-fixture", Version: "1"}, &mcp.ServerOptions{PageSize: 2, Instructions: "Fixture only"})
+	options := &mcp.ServerOptions{PageSize: 2, Instructions: "Fixture only"}
+	if os.Getenv("MCP_FIXTURE_TOOL_CATALOG") != "" {
+		options.SetCacheable = func(_ context.Context, _ mcp.Request, cache *mcp.Cacheable) {
+			*cache = mcp.Cacheable{TTLMs: 30000, CacheScope: "private"}
+		}
+	}
+	server := mcp.NewServer(&mcp.Implementation{Name: "tavi-fixture", Version: "1"}, options)
+	if lists := os.Getenv("MCP_FIXTURE_LISTS"); lists != "" {
+		server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+			return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
+				if method == "tools/list" {
+					appendRecord(lists)
+				}
+				return next(ctx, method, request)
+			}
+		})
+	}
 	for _, name := range []string{"instance", "echo", "sleep", "fail", "disconnect", "spawn_child", "large"} {
 		name := name
 		server.AddTool(&mcp.Tool{Name: name, Description: "fixture " + name, InputSchema: json.RawMessage(`{"type":"object"}`)}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -113,7 +131,7 @@ func fixture() *mcp.Server {
 func fixtureConfig(t *testing.T, provider Provider, project string, idle string) (*Config, Resolved) {
 	t.Helper()
 	binary, _ := os.Executable()
-	file := filepath.Join(project, "mcp_servers.json")
+	file := config.Path(project, config.MCPFile)
 	b, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{"fixture": ServerConfig{Command: binary, Args: []string{"__mock_stdio"}, Cwd: ".", Env: map[string]string{"MCP_FIXTURE_STARTS": filepath.Join(project, "starts"), "MCP_FIXTURE_CALLS": filepath.Join(project, "calls"), "MCP_FIXTURE_VALUE": "value"}, IdleTimeout: idle}}})
 	put(t, file, string(b))
 	cfg, e := LoadConfig(file, project, t.TempDir())
@@ -642,7 +660,7 @@ func TestMCPIntegrationStartupCancellationCleansServer(t *testing.T) {
 	cleanupWorkers(t, p, project)
 	binary, _ := os.Executable()
 	pidFile := filepath.Join(project, "pid")
-	config := &Config{Path: filepath.Join(project, "mcp_servers.json"), Project: project, Dir: project, Servers: map[string]json.RawMessage{}}
+	config := &Config{Path: config.Path(project, config.MCPFile), Project: project, Dir: project, Servers: map[string]json.RawMessage{}}
 	raw, _ := json.Marshal(ServerConfig{Command: binary, Args: []string{"__mock_hang"}, Env: map[string]string{"MCP_FIXTURE_PID": pidFile}})
 	config.Servers["hang"] = raw
 	r, e := config.Resolve("hang")
