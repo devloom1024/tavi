@@ -11,6 +11,8 @@ import (
 
 func TestStandardConfigPrefersProjectScopeAndUsesModuleCwd(t *testing.T) {
 	t.Setenv("TAVI_MCP_CONFIG", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_CONFIG_DIRS", "")
 	root, home := t.TempDir(), t.TempDir()
 	module := filepath.Join(root, "module")
 	cwd := filepath.Join(module, "src")
@@ -60,6 +62,8 @@ func put(t *testing.T, path, content string) {
 }
 func TestProjectSelectionAndNoMerge(t *testing.T) {
 	t.Setenv("TAVI_MCP_CONFIG", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_CONFIG_DIRS", "")
 	root := t.TempDir()
 	root, _ = filepath.EvalSymlinks(root)
 	home := t.TempDir()
@@ -105,6 +109,8 @@ func TestExplicitAndEnvironmentSelection(t *testing.T) {
 }
 func TestSelectedServerValidationAndFiltering(t *testing.T) {
 	t.Setenv("TAVI_MCP_CONFIG", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_CONFIG_DIRS", "")
 	t.Setenv("MCP_TEST_TOKEN", "value")
 	dir := t.TempDir()
 	put(t, config.Path(dir, config.MCPFile), `{"mcpServers":{"good":{"url":"https://example.com/mcp","headers":{"Authorization":"Bearer ${MCP_TEST_TOKEN}"},"allowedTools":["read_*"],"disabledTools":["read_secret"]},"bad":{"command":"${MCP_TEST_MISSING}"}}}`)
@@ -139,6 +145,8 @@ func TestParseArgumentsPreservesNumbers(t *testing.T) {
 
 func TestProjectBoundaryAndUserFallback(t *testing.T) {
 	t.Setenv("TAVI_MCP_CONFIG", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_CONFIG_DIRS", "")
 	outer := t.TempDir()
 	root := filepath.Join(outer, "repo")
 	child := filepath.Join(root, "sub")

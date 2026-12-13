@@ -386,11 +386,7 @@ func (f *sshFixture) echoShell(channel ssh.Channel) {
 
 func startAgent(t *testing.T, signer crypto.Signer) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "tavi-agent-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir := shortTempDir(t, "tavi-agent-")
 	path := (&RuntimeManager{Runtime: dir}).endpoint(filepath.Base(dir) + "-agent")
 	listener, err := listenEndpoint(path)
 	if err != nil {

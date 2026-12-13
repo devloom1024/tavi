@@ -108,7 +108,7 @@ func readSkillDirectory(dir, directoryName string) (skillSnapshot, error) {
 		return skillSnapshot{}, err
 	}
 	defer root.Close()
-	return readSkillRoot(root, directoryName, excludeSkillMetadata)
+	return readSkillRoot(root, dir, directoryName, excludeSkillMetadata)
 }
 
 type skillExclusion func(string, fs.DirEntry) bool
@@ -124,14 +124,14 @@ func excludeSkillMetadata(filename string, entry fs.DirEntry) bool {
 	return err == nil
 }
 
-func readSkillRoot(root *os.Root, directoryName string, exclude skillExclusion) (skillSnapshot, error) {
+func readSkillRoot(root *os.Root, rootDir, directoryName string, exclude skillExclusion) (skillSnapshot, error) {
 	files := map[string][]byte{}
 	remaining := maxSkillBytes
 	err := fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if name != "." && (entry.Name() == ".git" || (exclude != nil && exclude(filepath.Join(root.Name(), filepath.FromSlash(name)), entry))) {
+		if name != "." && (entry.Name() == ".git" || (exclude != nil && exclude(filepath.Join(rootDir, filepath.FromSlash(name)), entry))) {
 			if entry.IsDir() {
 				return fs.SkipDir
 			}

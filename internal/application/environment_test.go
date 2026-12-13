@@ -9,6 +9,8 @@ import (
 )
 
 func TestEnvironmentUsesModuleAndUserPaths(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_CONFIG_DIRS", "")
 	root, home := t.TempDir(), t.TempDir()
 	module := filepath.Join(root, "module")
 	cwd := filepath.Join(module, "src")
@@ -59,6 +61,8 @@ func TestEnvironmentUsesOnlyNewPathsAndPreservesJDKDetection(t *testing.T) {
 		{"environment", "", "11", "", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", "")
+			t.Setenv("XDG_CONFIG_DIRS", "")
 			homeDir := t.TempDir()
 			projectDir := filepath.Join(homeDir, "project")
 			if err := os.Mkdir(projectDir, 0700); err != nil {

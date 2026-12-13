@@ -85,7 +85,7 @@ func fetchSkill(ctx context.Context, source skillSource, selected string, locked
 			return skillSnapshot{}, source, failure("SKILL_SOURCE", "cannot open local skill directory", 2)
 		}
 		defer child.Close()
-		snapshot, err := readSkillRoot(child, filepath.Base(dir), exclude)
+		snapshot, err := readSkillRoot(child, dir, filepath.Base(dir), exclude)
 		return checkedSkill(snapshot, source, locked, err)
 	case "git":
 		return fetchGitSkill(ctx, source, selected, locked)
