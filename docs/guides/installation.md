@@ -1,10 +1,53 @@
-# 构建与安装
+# 安装、更新与构建
 
-从源码构建需要 Go 1.25 或更高版本。运行构建产物时，按所使用的子命令准备对应的工具或运行环境。
+## 一键安装（推荐）
 
-## 安装并验证
+从 GitHub Releases 下载对应平台的静态发布产物，校验 `checksums.txt` 的 SHA-256 后安装到 `~/.local/bin`（Windows 对应 `%USERPROFILE%\.local\bin`），并自动将安装目录加入用户 `PATH`。
 
-在仓库根目录执行当前平台的命令。
+### macOS 和 Linux
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/devloom1024/tavi/main/install.sh | bash
+```
+
+### Windows PowerShell
+
+```powershell
+irm https://raw.githubusercontent.com/devloom1024/tavi/main/install.ps1 | iex
+```
+
+### Windows CMD
+
+```cmd
+curl -fsSL https://raw.githubusercontent.com/devloom1024/tavi/main/install.cmd -o install.cmd && install.cmd && del install.cmd
+```
+
+安装脚本支持以下环境变量：
+
+| 变量 | 说明 | 默认值 |
+| --- | --- | --- |
+| `TAVI_VERSION` | 指定安装版本（如 `v0.1.0`） | `latest` |
+| `TAVI_INSTALL_DIR` | 自定义安装目录（兼容 `INSTALL_DIR`） | `~/.local/bin` / `%USERPROFILE%\.local\bin` |
+| `TAVI_NO_MODIFY_PATH` | 设为 `1` 时不自动修改 shell 配置或用户 `PATH` | `0` |
+| `TAVI_GITHUB_BASE_URL` | 自定义 GitHub 下载地址（如镜像/代理） | `https://github.com` |
+| `GH_TOKEN` / `GITHUB_TOKEN` | 私有仓库拉取 Release 时的鉴权 Token（可选） | 空 |
+
+## 在线更新
+
+安装后可直接使用 `tavi update` 从 GitHub Releases 检查并更新当前可执行文件：
+
+```bash
+tavi update                    # 检查并更新到最新版本
+tavi update --check            # 仅检查是否有新版本
+tavi update --version v0.1.0   # 安装或切换到指定版本
+tavi update --force            # 强制覆盖（含相同版本或 dev 开发构建）
+```
+
+更新过程会通过 `checksums.txt` 验证 SHA-256，并在同目录原子替换可执行文件（Windows 会先重命名运行中的 `tavi.exe` 再落盘新文件）。
+
+## 从源码安装并验证
+
+从源码构建需要 Go 1.25 或更高版本。在仓库根目录执行当前平台的命令。
 
 Windows
 

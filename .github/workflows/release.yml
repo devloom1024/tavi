@@ -66,27 +66,59 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Build
+      - name: Build and package
         run: |
-          mkdir -p bin
+          mkdir -p dist
           LDFLAGS="-s -w -X main.version=${RELEASE_TAG#v}"
 
-          GOOS=linux   GOARCH=amd64 go build -ldflags "${LDFLAGS}" -o bin/tavi-linux-amd64   .
-          GOOS=linux   GOARCH=arm64 go build -ldflags "${LDFLAGS}" -o bin/tavi-linux-arm64   .
-          GOOS=darwin  GOARCH=amd64 go build -ldflags "${LDFLAGS}" -o bin/tavi-darwin-amd64  .
-          GOOS=darwin  GOARCH=arm64 go build -ldflags "${LDFLAGS}" -o bin/tavi-darwin-arm64  .
-          GOOS=windows GOARCH=amd64 go build -ldflags "${LDFLAGS}" -o bin/tavi-windows-amd64.exe .
-          GOOS=windows GOARCH=arm64 go build -ldflags "${LDFLAGS}" -o bin/tavi-windows-arm64.exe .
+          for target in \
+            "linux amd64" \
+            "linux arm64" \
+            "darwin amd64" \
+            "darwin arm64" \
+            "windows amd64" \
+            "windows arm64"
+          do
+            set -- $target
+            target_os="$1"
+            target_arch="$2"
+            stage="$(mktemp -d)"
+            binary="tavi"
+            if [ "$target_os" = "windows" ]; then
+              binary="tavi.exe"
+            fi
+
+            CGO_ENABLED=0 GOOS="$target_os" GOARCH="$target_arch" \
+              go build -trimpath -ldflags "${LDFLAGS}" -o "${stage}/${binary}" .
+
+            files="${binary}"
+            if [ -f README.md ]; then
+              cp README.md "${stage}/README.md"
+              files="${files} README.md"
+            fi
+            if [ -f LICENSE ]; then
+              cp LICENSE "${stage}/LICENSE"
+              files="${files} LICENSE"
+            fi
+
+            if [ "$target_os" = "windows" ]; then
+              (cd "${stage}" && zip -q "${GITHUB_WORKSPACE}/dist/tavi-${target_os}-${target_arch}.zip" ${files})
+            else
+              chmod 0755 "${stage}/${binary}"
+              tar -C "${stage}" -czf "${GITHUB_WORKSPACE}/dist/tavi-${target_os}-${target_arch}.tar.gz" ${files}
+            fi
+            rm -rf "${stage}"
+          done
 
       - name: Generate checksums
-        working-directory: bin
-        run: sha256sum tavi-* > checksums.txt
+        working-directory: dist
+        run: sha256sum tavi-*.tar.gz tavi-*.zip > checksums.txt
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: tavi-binaries
-          path: bin/*
+          path: dist/*
 
   release:
     needs: build
@@ -99,10 +131,10 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: tavi-binaries
-          path: bin
+          path: dist
 
       - name: Upload Release Assets
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release upload "$RELEASE_TAG" bin/* --clobber
+        run: gh release upload "$RELEASE_TAG" dist/* --clobber

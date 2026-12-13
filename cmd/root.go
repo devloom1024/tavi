@@ -77,6 +77,7 @@ func NewRootCmd() *cobra.Command {
 		newOpenModule(),
 		newToolchainModule(),
 		commandModule{command: newSSHCommand()},
+		commandModule{command: newUpdateCommand()},
 		commandModule{command: &cobra.Command{
 			Use: "version", Short: "Print tavi version", Args: cobra.NoArgs,
 			RunE: func(c *cobra.Command, _ []string) error { return handleVersion(c) },

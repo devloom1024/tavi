@@ -2,23 +2,36 @@
 
 Tavi（读作「塔维」）是供 agent 和终端用户使用的命令行工具集。它可以按项目选择 Maven 工具链、发现、调用和发布 MCP 工具，以及用 VS Code 或 IntelliJ IDEA 打开目录。
 
-## 安装并验证
+## 一键安装与更新
 
-从源码安装需要 Go 1.25 或更高版本。在仓库根目录运行对应的命令。
-
-Windows
-
-```powershell
-.\run.bat install
-```
-
-macOS 和 Linux
+### macOS / Linux
 
 ```bash
-bash ./run.sh install
+curl -fsSL https://raw.githubusercontent.com/devloom1024/tavi/main/install.sh | bash
 ```
 
-各平台默认安装到用户主目录的 `.local/bin`。按脚本提示将安装目录加入 `PATH`，再运行 `tavi --help` 确认能够看到命令列表。自定义目录和 `PATH` 排查见[安装指南](docs/guides/installation.md)。
+### Windows PowerShell
+
+```powershell
+irm https://raw.githubusercontent.com/devloom1024/tavi/main/install.ps1 | iex
+```
+
+### Windows CMD
+
+```cmd
+curl -fsSL https://raw.githubusercontent.com/devloom1024/tavi/main/install.cmd -o install.cmd && install.cmd && del install.cmd
+```
+
+安装脚本会从 GitHub Releases 下载对应平台的静态构建产物并校验 SHA-256，默认安装到 `~/.local/bin`（Windows 为 `%USERPROFILE%\.local\bin`）并自动加入 `PATH`。
+
+后续可直接通过内置命令更新：
+
+```bash
+tavi update          # 更新到最新 GitHub Release
+tavi update --check  # 仅检查新版本
+```
+
+从源码构建、自定义安装目录与 `PATH` 排查见[安装指南](docs/guides/installation.md)。
 
 ## 快速开始
 
