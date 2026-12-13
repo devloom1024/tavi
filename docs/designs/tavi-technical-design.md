@@ -127,7 +127,7 @@ tavi-darwin-arm64
 
 - 推送到 `main` 会运行 Release Please。首次发布候选版本为 `0.1.0`，后续版本根据已发布版本及提交推导。仓库须允许 GitHub Actions 创建 PR。[Release Please 工作流](../../.github/workflows/release-please.yml)
 - 准备发布时，审查 Release Please 生成的发布 PR，核对版本和变更日志，并将手写的未发布说明归入对应版本。合并发布 PR 后，Release Please 创建标签和 GitHub Release，并直接调用二进制工作流。
-- 二进制工作流检出发布标签，运行三平台测试、构建六种二进制、生成 `checksums.txt` 并上传到同一 Release。手动发布 GitHub Release 也会触发此工作流。需要补传资产时，可以手动运行 `release` 并填写已有 Release 的标签。[二进制发布工作流](../../.github/workflows/release.yml)
+- 二进制工作流检出发布标签，运行三平台测试、以 `CGO_ENABLED=0 -trimpath` 构建六平台静态归档（`tavi-<os>-<arch>.tar.gz` / `.zip`）、生成 `checksums.txt` 并上传到同一 Release。手动发布 GitHub Release 也会触发此工作流。需要补传资产时，可以手动运行 `release` 并填写已有 Release 的标签。[二进制发布工作流](../../.github/workflows/release.yml)
 
 ### 验证入口
 

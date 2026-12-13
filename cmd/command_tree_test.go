@@ -25,7 +25,7 @@ func TestCommandTreeHelpHasNoSideEffects(t *testing.T) {
 		{"help", "mvn"}, {"help", "mcp"}, {"help", "mcp", "request"}, {"help", "open", "config"},
 		{"--help", "mvn"}, {"--help", "mcp"}, {"toolchain", "--help", "init"}, {"mcp", "--help", "info"},
 		{"mcp", "--help"}, {"mcp", "request", "--help"}, {"mcp", "help", "request"}, {"mcp-server", "--help"}, {"open", "--help"}, {"open", "config", "--help"},
-		{"toolchain", "--help"}, {"toolchain", "init", "--help"}, {"toolchain", "info", "--help"}, {"toolchain", "list", "--help"}, {"version", "--help"},
+		{"toolchain", "--help"}, {"toolchain", "init", "--help"}, {"toolchain", "info", "--help"}, {"toolchain", "list", "--help"}, {"update", "--help"}, {"version", "--help"},
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			c := NewRootCmd()

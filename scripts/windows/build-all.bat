@@ -18,5 +18,6 @@ set "GOOS=%~1"
 set "GOARCH=%~2"
 set "OUTPUT=bin\tavi-%~1-%~2"
 if "%~1"=="windows" set "OUTPUT=%OUTPUT%.exe"
-go build -ldflags "-s -w -X main.version=%VERSION%" -o "%OUTPUT%" .
+set "CGO_ENABLED=0"
+go build -trimpath -ldflags "-s -w -X main.version=%VERSION%" -o "%OUTPUT%" .
 exit /b %errorlevel%
