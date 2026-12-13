@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.0](https://github.com/devloom1024/tavi/compare/v0.1.0...v0.2.0) (2026-12-13)
+
+
+### Features
+
+* add one-line install scripts, self-update command, and static release archives ([6a6bcdb](https://github.com/devloom1024/tavi/commit/6a6bcdb8bde26ac1fcf290bf5f841ac598ceb47a))
+* add one-line install scripts, self-update command, and static release archives ([f649050](https://github.com/devloom1024/tavi/commit/f649050aa8d28ed3af1fd0e8ecce35762af56be4))
+
 ## 0.1.0 (2026-12-13)
 
 
