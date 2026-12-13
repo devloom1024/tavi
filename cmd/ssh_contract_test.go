@@ -149,8 +149,7 @@ func TestSSHExecStripsDelimiterAndPropagatesRemoteExit(t *testing.T) {
 	}
 	defer os.RemoveAll(runtimeDir)
 	t.Setenv("TAVI_SSH_RUNTIME_DIR", runtimeDir)
-	endpoint := filepath.Join(runtimeDir, "worker.sock")
-	listener, err := net.Listen("unix", endpoint)
+	listener, endpoint, err := listenTestSSHWorker(runtimeDir, "worker")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,8 +276,7 @@ func TestSSHListAndPSTableAndProfileIDCLI(t *testing.T) {
 	}
 
 	// Start a mock worker listener answering ping for one active session on prod/api.
-	endpoint := filepath.Join(runtimeDir, "3f8a1c2d0001.sock")
-	listener, err := net.Listen("unix", endpoint)
+	listener, endpoint, err := listenTestSSHWorker(runtimeDir, "3f8a1c2d0001")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -363,8 +361,7 @@ func TestSSHExecBySessionShortIDAndProfileID(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	endpoint := filepath.Join(runtimeDir, "9b4e701a0001.sock")
-	listener, err := net.Listen("unix", endpoint)
+	listener, endpoint, err := listenTestSSHWorker(runtimeDir, "9b4e701a0001")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -23,8 +23,13 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Test
-        run: go test ./... -count=1 -timeout 180s
+      - name: Test on Windows
+        if: runner.os == 'Windows'
+        run: .\run.bat test
+
+      - name: Test on Linux or macOS
+        if: runner.os != 'Windows'
+        run: bash ./run.sh test
 
       - name: Vet
         run: go vet ./...

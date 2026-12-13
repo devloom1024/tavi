@@ -2,18 +2,15 @@ package javarun
 
 import (
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
-
-	"github.com/BurntSushi/toml"
 
 	"tavi/internal/config"
 	"tavi/internal/i18n"
 )
-
-const ConfigFile = "config.run.toml"
 
 type Kind string
 
@@ -23,29 +20,35 @@ const (
 )
 
 type Target struct {
-	Name    string   `toml:"-"`
-	File    string   `toml:"file"`
-	Module  string   `toml:"module"`
-	Main    string   `toml:"main"`
-	Args    []string `toml:"args"`
-	JVMArgs []string `toml:"jvm_args"`
-	WorkDir string   `toml:"workdir"`
+	Name       string   `toml:"-"`
+	File       string   `toml:"file"`
+	ProjectDir string   `toml:"project_dir"`
+	Module     string   `toml:"module"`
+	Main       string   `toml:"main"`
+	Args       []string `toml:"args"`
+	JVMArgs    []string `toml:"jvm_args"`
+	WorkDir    string   `toml:"workdir"`
 }
 
 type Project struct {
-	Root    string            `toml:"-"`
+	Root    string
+	Kind    Kind
+	Default string
+	Targets map[string]Target
+}
+
+type javaConfig struct {
 	Kind    Kind              `toml:"type"`
-	Default string            `toml:"default"`
 	Targets map[string]Target `toml:"targets"`
 }
 
 func LoadProject(dir, home string) (Project, error) {
-	project := Project{Root: dir, Kind: Source}
-	configPath, base, err := config.FindProject(dir, home, ConfigFile)
+	file, base, err := loadRunConfig(dir, home)
 	if err != nil {
-		return project, err
+		return Project{}, err
 	}
-	if configPath == "" {
+	project := Project{Root: base, Kind: Source}
+	if !file.HasJava {
 		root, err := findMavenRoot(dir, config.GitRoot(dir))
 		if root != "" {
 			project.Root, project.Kind = root, Maven
@@ -53,36 +56,42 @@ func LoadProject(dir, home string) (Project, error) {
 		return project, err
 	}
 
-	project.Root = base
-	metadata, err := toml.DecodeFile(configPath, &project)
-	if err != nil {
-		return project, i18n.Errorf("read Java run configuration %q: %w", configPath, err)
+	project.Kind, project.Default, project.Targets = file.Kind, file.LegacyDefault, file.Targets
+	if file.Java != nil {
+		project.Kind, project.Targets = file.Java.Kind, file.Java.Targets
 	}
-	if keys := metadata.Undecoded(); len(keys) > 0 {
-		return project, i18n.Errorf("unknown field %s in Java run configuration %q", keys[0], configPath)
+	if file.Defaults.Java != "" {
+		project.Default = file.Defaults.Java
 	}
-	if !metadata.IsDefined("type") {
-		_, err := os.Stat(filepath.Join(base, "pom.xml"))
-		switch {
-		case err == nil:
+	if project.Kind == "" {
+		project.Kind = Source
+		if _, err := os.Stat(filepath.Join(base, "pom.xml")); err == nil {
 			project.Kind = Maven
-		case !errors.Is(err, os.ErrNotExist):
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return project, err
 		}
-	}
-	switch project.Kind {
-	case Source:
-	case Maven:
-		if _, err := os.Stat(filepath.Join(base, "pom.xml")); err != nil {
-			return project, i18n.Errorf("Maven project at %q requires pom.xml: %w", base, err)
+		for _, target := range project.Targets {
+			if target.ProjectDir != "" {
+				project.Kind = Maven
+				break
+			}
 		}
-	default:
-		return project, i18n.Errorf("unsupported Java project type %q", project.Kind)
 	}
 	for _, target := range project.ConfiguredTargets() {
 		if err := target.validate(project.Kind); err != nil {
 			return project, i18n.Errorf("invalid Java target %q: %w", target.Name, err)
 		}
+	}
+	switch project.Kind {
+	case Source:
+	case Maven:
+		for _, dir := range project.MavenDirs() {
+			if err := requirePOM(filepath.Join(base, dir)); err != nil {
+				return project, err
+			}
+		}
+	default:
+		return project, i18n.Errorf("unsupported Java project type %q", project.Kind)
 	}
 	if project.Default != "" {
 		if _, ok := project.Targets[project.Default]; !ok {
@@ -92,23 +101,44 @@ func LoadProject(dir, home string) (Project, error) {
 	return project, nil
 }
 
+func requirePOM(dir string) error {
+	path := filepath.Join(dir, "pom.xml")
+	info, err := os.Stat(path)
+	if err != nil {
+		return i18n.Errorf("Maven project at %q requires pom.xml: %w", dir, err)
+	}
+	if !info.Mode().IsRegular() {
+		return i18n.Errorf("Maven POM is not a regular file: %q", path)
+	}
+	return nil
+}
+
+func (p Project) MavenDirs() []string {
+	if len(p.Targets) == 0 {
+		return []string{"."}
+	}
+	dirs := make(map[string]struct{})
+	for _, target := range p.Targets {
+		dirs[filepath.Clean(target.ProjectDir)] = struct{}{}
+	}
+	return slices.Sorted(maps.Keys(dirs))
+}
+
 func (p Project) ConfiguredTarget(name string) (Target, bool) {
 	target, ok := p.Targets[name]
 	target.Name = name
 	if p.Kind == Maven {
 		target.Module = filepath.Clean(target.Module)
+		if target.ProjectDir != "" {
+			target.ProjectDir = filepath.Clean(target.ProjectDir)
+		}
 	}
 	return target, ok
 }
 
 func (p Project) ConfiguredTargets() []Target {
-	names := make([]string, 0, len(p.Targets))
-	for name := range p.Targets {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	targets := make([]Target, 0, len(names))
-	for _, name := range names {
+	targets := make([]Target, 0, len(p.Targets))
+	for _, name := range slices.Sorted(maps.Keys(p.Targets)) {
 		target, _ := p.ConfiguredTarget(name)
 		targets = append(targets, target)
 	}
@@ -120,7 +150,7 @@ func (t Target) validate(kind Kind) error {
 		return i18n.Errorf("Java target name is empty")
 	}
 	if kind == Source {
-		if filepath.Ext(t.File) != ".java" || t.Module != "" || t.Main != "" {
+		if filepath.Ext(t.File) != ".java" || t.ProjectDir != "" || t.Module != "" || t.Main != "" {
 			return i18n.Errorf("a source target requires file ending in .java")
 		}
 		return nil
@@ -130,6 +160,9 @@ func (t Target) validate(kind Kind) error {
 	}
 	if !filepath.IsLocal(t.Module) {
 		return i18n.Errorf("Maven module must be a path relative to the project root: %q", t.Module)
+	}
+	if t.ProjectDir != "" && !filepath.IsLocal(t.ProjectDir) {
+		return i18n.Errorf("Maven project directory must be relative to the run configuration: %q", t.ProjectDir)
 	}
 	return nil
 }

@@ -44,6 +44,8 @@ bash ./run.sh test
 
 也可以从仓库根目录直接运行构建产物。Windows 使用 `.\bin\tavi.exe --help`，macOS 和 Linux 使用 `./bin/tavi --help`。
 
+本地和 CI 共用平台测试脚本，每个测试包的超时为 180 秒。Windows 串行测试各包，并使用 Job Object 管理本轮进程树。测试入口退出时，Windows 会回收仍在运行的子进程。编写集成测试时，在 worker 启动成功后立即注册清理，并通过明确的测试子进程入口调用 worker。
+
 ## 命令与别名
 
 脚本和 agent 使用正式命令 `tavi`。在个人终端中可以把 `ta` 设为别名。

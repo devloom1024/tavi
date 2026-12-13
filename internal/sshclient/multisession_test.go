@@ -3,7 +3,6 @@ package sshclient
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -90,14 +89,7 @@ func TestRuntimeManagerMultiSessionAliasShortIDAndProfileOps(t *testing.T) {
 	keychain := &fakeKeychain{values: map[string]string{"production/api": "secret"}, errors: map[string]error{}}
 	broker := NewCredentialBroker(keychain, time.Minute)
 	runtimeDir := shortRuntimeDir(t)
-	workerScript := filepath.Join(runtimeDir, "worker.sh")
-	script := fmt.Sprintf("#!/bin/sh\nexec \"$TAVI_SSH_TEST_BINARY\" -test.run=TestSSHWorkerHelper -- \"$@\"\n")
-	if err := os.WriteFile(workerScript, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("TAVI_SSH_TEST_BINARY", os.Args[0])
-	t.Setenv("TAVI_SSH_WORKER_HELPER", "1")
-	manager := NewRuntimeManager(cfg, broker, runtimeDir, workerScript)
+	manager := NewRuntimeManager(cfg, broker, runtimeDir, "")
 	manager.StartTimeout = 5 * time.Second
 
 	// Start first session by numeric profile ID "1" with alias "logs".

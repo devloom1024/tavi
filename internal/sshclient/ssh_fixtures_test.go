@@ -232,15 +232,6 @@ type sshFixture struct {
 	done        chan struct{}
 }
 
-func TestSSHWorkerHelper(t *testing.T) {
-	if os.Getenv("TAVI_SSH_WORKER_HELPER") != "1" {
-		return
-	}
-	if err := RunWorker(context.Background(), os.Stdin); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func newSSHFixture(t *testing.T, password string, publicKey bool) *sshFixture {
 	t.Helper()
 	_, hostPrivate, err := ed25519.GenerateKey(rand.Reader)
@@ -400,8 +391,8 @@ func startAgent(t *testing.T, signer crypto.Signer) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	path := filepath.Join(dir, "agent.sock")
-	listener, err := net.Listen("unix", path)
+	path := (&RuntimeManager{Runtime: dir}).endpoint(filepath.Base(dir) + "-agent")
+	listener, err := listenEndpoint(path)
 	if err != nil {
 		t.Fatal(err)
 	}

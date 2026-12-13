@@ -28,9 +28,10 @@ bash ./run.sh install
 tavi run java Hello.java -- --name Alice
 tavi run java --list
 tavi run java --target api
+tavi run cmd --target frontend-dev
 ```
 
-`tavi run java` 使用项目中的默认目标，或者自动查找当前目录中的 Java 入口。可提交启动配置让团队共用同一条命令。[Java 程序运行指南](docs/guides/java.md)
+`tavi run java` 可运行配置目标或自动发现的 Java 入口。`tavi run cmd` 可运行前端开发服务器等项目命令。团队可在仓库根目录共享这两类目标。[项目运行指南](docs/guides/java.md)
 
 ### 运行 Maven
 

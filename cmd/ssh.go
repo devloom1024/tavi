@@ -20,6 +20,7 @@ import (
 )
 
 var sshIsInteractive = defaultSSHInteractive
+var startSSHCredentialBroker = sshclient.EnsureCredentialBroker
 
 func defaultSSHInteractive(cmd *cobra.Command, jsonMode bool) bool {
 	if jsonMode {
@@ -44,11 +45,8 @@ func newSSHCommand() *cobra.Command {
 	}
 	broker := sshclient.NewRemoteCredentialBroker(sshclient.SystemKeychain{}, 0, runtimeDir)
 	ensureBroker := func(ctx context.Context) {
-		if strings.HasSuffix(os.Args[0], ".test") {
-			return
-		}
 		binary, _ := os.Executable()
-		_ = sshclient.EnsureCredentialBroker(ctx, runtimeDir, binary)
+		_ = startSSHCredentialBroker(ctx, runtimeDir, binary)
 	}
 	root := &cobra.Command{Use: "ssh", Short: "Manage SSH profiles and sessions"}
 	root.PersistentFlags().StringVar(&configPath, "config", "", "SSH TOML configuration")

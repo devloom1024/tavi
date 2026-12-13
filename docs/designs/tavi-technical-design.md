@@ -131,7 +131,7 @@ tavi-darwin-arm64
 
 ### 验证入口
 
-本地运行 `go test ./... -count=1` 和 `go vet ./...`。[PR 测试工作流](../../.github/workflows/pr-test.yml) 在 Windows、Linux 和 macOS 上验证，另在 Linux 上运行 race 检测。
+本地通过[平台测试脚本](../guides/installation.md#单独构建和测试)运行测试，并执行 `go vet ./...`。[PR 测试工作流](../../.github/workflows/pr-test.yml) 在 Windows、Linux 和 macOS 上验证，另在 Linux 上运行 race 检测。
 
 - 命令层测试覆盖命令树和多级帮助、Maven 参数透传、配置查询及中英文输出。
 - 工具链与 Maven 测试覆盖配置查找、安装选择、启动参数和预览。

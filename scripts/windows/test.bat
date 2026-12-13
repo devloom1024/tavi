@@ -2,4 +2,5 @@
 setlocal
 set "PROJECT_DIR=%~dp0..\.."
 cd /d "%PROJECT_DIR%"
-go test ./...
+go run scripts/windows/testjob.go
+exit /b %errorlevel%

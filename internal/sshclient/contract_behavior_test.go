@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -107,7 +108,7 @@ func runConfigScenario(t *testing.T, id string) error {
 			return err
 		}
 		info, err := os.Stat(cfg.Path)
-		if err != nil || info.Mode().Perm() != 0600 {
+		if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) {
 			return fmt.Errorf("config permissions: %v %v", info, err)
 		}
 		data, _ := os.ReadFile(cfg.Path)
@@ -388,8 +389,8 @@ func runAgentDenialScenario(t *testing.T) error {
 		return err
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	path := filepath.Join(dir, "agent.sock")
-	listener, err := net.Listen("unix", path)
+	path := (&RuntimeManager{Runtime: dir}).endpoint(filepath.Base(dir) + "-agent")
+	listener, err := listenEndpoint(path)
 	if err != nil {
 		return err
 	}
@@ -465,7 +466,7 @@ func runLifecycleScenario(t *testing.T, id string) error {
 			return err
 		}
 		info, err := os.Stat(filepath.Dir(m.statePath(state.ID)))
-		if err != nil || info.Mode().Perm()&0077 != 0 {
+		if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) {
 			return fmt.Errorf("runtime is not private: %v %v", info, err)
 		}
 		data, _ := os.ReadFile(m.statePath(state.ID))
@@ -1031,7 +1032,7 @@ func runUnresponsiveStopScenario(t *testing.T) error {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(runtimeDir) })
 	m := &RuntimeManager{Config: testConfig(), Runtime: runtimeDir, DrainTimeout: 30 * time.Millisecond}
-	endpoint := filepath.Join(runtimeDir, "unresponsive.sock")
+	endpoint := m.endpoint(filepath.Base(runtimeDir) + "-unresponsive")
 	listener, err := listenEndpoint(endpoint)
 	if err != nil {
 		return err
@@ -1238,7 +1239,7 @@ func runCompatibilityScenario(t *testing.T, id string) error {
 
 func TestSSHRuntimeAttachReturnsSessionState(t *testing.T) {
 	dir := shortRuntimeDir(t)
-	endpoint := filepath.Join(dir, "worker.sock")
+	endpoint := (&RuntimeManager{Runtime: dir}).endpoint(filepath.Base(dir))
 	listener, err := listenEndpoint(endpoint)
 	if err != nil {
 		t.Fatal(err)
@@ -1268,7 +1269,7 @@ func TestSSHRuntimeAttachReturnsSessionState(t *testing.T) {
 
 func TestSSHRuntimeCallHonorsContextDeadline(t *testing.T) {
 	dir := shortRuntimeDir(t)
-	endpoint := filepath.Join(dir, "worker.sock")
+	endpoint := (&RuntimeManager{Runtime: dir}).endpoint(filepath.Base(dir))
 	listener, err := listenEndpoint(endpoint)
 	if err != nil {
 		t.Fatal(err)
@@ -1404,7 +1405,7 @@ func TestCredentialBrokerRejectsUnauthenticatedRPC(t *testing.T) {
 
 func TestRuntimeCallUsesDefaultIPCDeadline(t *testing.T) {
 	dir := shortRuntimeDir(t)
-	endpoint := filepath.Join(dir, "worker.sock")
+	endpoint := (&RuntimeManager{Runtime: dir}).endpoint(filepath.Base(dir))
 	listener, err := listenEndpoint(endpoint)
 	if err != nil {
 		t.Fatal(err)

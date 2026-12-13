@@ -42,7 +42,7 @@ func newRunCommand() *cobra.Command {
 	java.Flags().StringVar(&options.main, "class", "", "Select a Java main class")
 	java.Flags().BoolVar(&options.list, "list", false, "List configured and discovered Java targets")
 	java.Flags().BoolVar(&options.dryRun, "dry-run", false, "Preview the build and Java launch")
-	group.AddCommand(java)
+	group.AddCommand(java, newCommandRun())
 	return group
 }
 
@@ -117,7 +117,14 @@ func (o javaRunOptions) selectTarget(cmd *cobra.Command, project javarun.Project
 		return empty, i18n.Errorf("invalid Java main class %q", o.main)
 	}
 	if o.module != "" && o.main != "" {
-		return javarun.Target{Module: o.module, Main: o.main}, nil
+		target := javarun.Target{Module: o.module, Main: o.main}
+		for _, dir := range project.MavenDirs() {
+			if module, err := filepath.Rel(dir, o.module); err == nil && filepath.IsLocal(module) &&
+				(dir != "." && len(dir) > len(target.ProjectDir)) {
+				target.ProjectDir, target.Module = dir, module
+			}
+		}
+		return target, nil
 	}
 	if !o.list && o.module == "" && o.main == "" && len(configured) > 0 {
 		if project.Default != "" {
@@ -127,11 +134,7 @@ func (o javaRunOptions) selectTarget(cmd *cobra.Command, project javarun.Project
 		return chooseJavaTarget(cmd, project, configured)
 	}
 
-	java, err := resolveJavaAt(project.Root)
-	if err != nil {
-		return empty, err
-	}
-	discovered, err := project.Discover(cmd.Context(), java)
+	discovered, err := discoverJavaTargets(cmd, project)
 	if err != nil {
 		return empty, err
 	}
@@ -141,11 +144,45 @@ func (o javaRunOptions) selectTarget(cmd *cobra.Command, project javarun.Project
 	}
 	var matches []javarun.Target
 	for _, target := range discovered {
-		if (o.module == "" || target.Module == o.module) && (o.main == "" || target.Main == o.main) {
+		if (o.module == "" || javaModulePath(target) == o.module) && (o.main == "" || target.Main == o.main) {
 			matches = append(matches, target)
 		}
 	}
 	return chooseJavaTarget(cmd, project, matches)
+}
+
+func discoverJavaTargets(cmd *cobra.Command, project javarun.Project) ([]javarun.Target, error) {
+	dirs := []string{"."}
+	if project.Kind == javarun.Maven {
+		dirs = project.MavenDirs()
+	}
+	var targets []javarun.Target
+	for _, dir := range dirs {
+		scope := project
+		scope.Root = filepath.Join(project.Root, dir)
+		java, err := resolveJavaAt(scope.Root)
+		if err != nil {
+			return nil, err
+		}
+		found, err := scope.Discover(cmd.Context(), java)
+		if err != nil {
+			return nil, err
+		}
+		for _, target := range found {
+			if dir != "." {
+				target.ProjectDir = dir
+			}
+			targets = append(targets, target)
+		}
+	}
+	return targets, nil
+}
+
+func javaModulePath(target javarun.Target) string {
+	if target.Module == "" {
+		return ""
+	}
+	return filepath.Join(target.ProjectDir, target.Module)
 }
 
 func omitConfiguredJavaTargets(project javarun.Project, discovered, configured []javarun.Target) []javarun.Target {
@@ -153,7 +190,7 @@ func omitConfiguredJavaTargets(project javarun.Project, discovered, configured [
 		if project.Kind == javarun.Source {
 			return util.ResolvePath(target.File, project.Root)
 		}
-		return target.Module + "\x00" + target.Main
+		return javaModulePath(target) + "\x00" + target.Main
 	}
 	seen := make(map[string]bool)
 	for _, target := range configured {
@@ -206,9 +243,9 @@ func writeJavaTargets(cmd *cobra.Command, output io.Writer, project javarun.Proj
 		case target.File != "":
 			selection = prefix + quoteJavaSelection(util.ResolvePath(target.File, project.Root))
 		default:
-			selection = projectCommand + " --module " + quoteJavaSelection(target.Module) + " --class " + quoteJavaSelection(target.Main)
+			selection = projectCommand + " --module " + quoteJavaSelection(javaModulePath(target)) + " --class " + quoteJavaSelection(target.Main)
 		}
-		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\n", target.Name, target.Module, target.DisplayEntry(), source, selection)
+		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\n", target.Name, javaModulePath(target), target.DisplayEntry(), source, selection)
 	}
 	return table.Flush()
 }
@@ -227,7 +264,8 @@ func (o *javaRunOptions) launch(cmd *cobra.Command, project javarun.Project, tar
 	if args == nil {
 		args = target.Args
 	}
-	workDir := project.Root
+	projectDir := filepath.Join(project.Root, target.ProjectDir)
+	workDir := projectDir
 	if project.Kind == javarun.Source && target.Name == "" {
 		workDir = filepath.Dir(util.ResolvePath(target.File, project.Root))
 	}
@@ -252,7 +290,7 @@ func (o *javaRunOptions) launch(cmd *cobra.Command, project javarun.Project, tar
 		}
 		javaArgs = append(javaArgs, path)
 	} else {
-		cfg, err := javaMavenConfig(project.Root)
+		cfg, err := javaMavenConfig(projectDir)
 		if err != nil {
 			return err
 		}
@@ -263,6 +301,11 @@ func (o *javaRunOptions) launch(cmd *cobra.Command, project javarun.Project, tar
 		}
 		classpath := "<Maven runtime classpath>"
 		if o.dryRun {
+			if target.ProjectDir != "" && target.ProjectDir != "." {
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s: %s\n", commandTranslator(cmd).Text("Maven working directory"), build.Dir); err != nil {
+					return err
+				}
+			}
 			if _, err := fmt.Fprintln(cmd.OutOrStdout(), process.Render(build)); err != nil {
 				return err
 			}
@@ -273,6 +316,11 @@ func (o *javaRunOptions) launch(cmd *cobra.Command, project javarun.Project, tar
 			}
 		}
 		javaArgs = append(javaArgs, "-cp", classpath, target.Main)
+	}
+	if o.dryRun && (workDir != project.Root || (target.ProjectDir != "" && target.ProjectDir != ".")) {
+		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s: %s\n", commandTranslator(cmd).Text("Working directory"), workDir); err != nil {
+			return err
+		}
 	}
 	return runJavaProcess(cmd, java, workDir, append(javaArgs, args...), o.dryRun)
 }

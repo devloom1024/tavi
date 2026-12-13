@@ -2,9 +2,7 @@ package sshclient
 
 import (
 	"context"
-	"fmt"
 	"os"
-	"path/filepath"
 	"testing"
 	"time"
 )
@@ -21,19 +19,13 @@ func TestSSHRuntimeManagerStartsRealWorkerPIDAndIPC(t *testing.T) {
 	keychain := &fakeKeychain{values: map[string]string{"production/api": "secret"}, errors: map[string]error{}}
 	broker := NewCredentialBroker(keychain, time.Minute)
 	runtimeDir := shortRuntimeDir(t)
-	workerScript := filepath.Join(runtimeDir, "worker.sh")
-	script := fmt.Sprintf("#!/bin/sh\nexec \"$TAVI_SSH_TEST_BINARY\" -test.run=TestSSHWorkerHelper -- \"$@\"\n")
-	if err := os.WriteFile(workerScript, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("TAVI_SSH_TEST_BINARY", os.Args[0])
-	t.Setenv("TAVI_SSH_WORKER_HELPER", "1")
-	manager := NewRuntimeManager(cfg, broker, runtimeDir, workerScript)
+	manager := NewRuntimeManager(cfg, broker, runtimeDir, "")
 	manager.StartTimeout = 5 * time.Second
 	state, err := manager.Start(context.Background(), "production/api")
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = manager.Kill(context.Background(), state.ID) })
 	if state.PID == 0 || state.PID == os.Getpid() || state.Status != StatusReady {
 		t.Fatalf("worker was not a separate ready process: %#v", state)
 	}
