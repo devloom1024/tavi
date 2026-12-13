@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.1.0 (2026-12-13)
+
+
+### ⚠ BREAKING CHANGES
+
+* Use mcp request for client RPCs and mcp-server for publishing. Server skills use profile-scoped configuration and locks.
+
+### Features
+
+* add native SSH session management ([0858c48](https://github.com/devloom1024/tavi/commit/0858c48d9bad45a34296e33e4b4dc1d9a70ba2f6))
+* add progressive MCP discovery and skills ([8e6b6ac](https://github.com/devloom1024/tavi/commit/8e6b6ac39f3af46d4339807589c9e6d9cd9d76bf))
+* add resident SSH credential broker ([b64d0a0](https://github.com/devloom1024/tavi/commit/b64d0a021a1c58859e74b0c93382f4cb7f71cf4f))
+* add SSH sessions, standalone MCP server, skills, and project runners ([fd7fdcd](https://github.com/devloom1024/tavi/commit/fd7fdcd754e6c4ed376a7a0b7302745da8f0e8ff))
+* add standalone MCP server and unified requests ([b11b266](https://github.com/devloom1024/tavi/commit/b11b266321feacc1ab5f0d802f6a634550c104a1))
+* add unified command logging ([1e6988d](https://github.com/devloom1024/tavi/commit/1e6988de2db1d5dfec933ef4661ac5cfa5c12520))
+* adopt XDG paths for Tavi installation and configuration ([0295795](https://github.com/devloom1024/tavi/commit/02957950974105e3f656b3728379ba1e5cbee9c4))
+* initial Tavi MVP ([199c1e4](https://github.com/devloom1024/tavi/commit/199c1e435ff4facd42b25d36379d0de6d9acc368))
+* **java:** add source and Maven application runs ([367f8f7](https://github.com/devloom1024/tavi/commit/367f8f7b842c3c7dd9d7ac12d52ba98c65ff1ed4))
+* **run:** add command targets, project_dir support, and Windows test fixes ([02c4159](https://github.com/devloom1024/tavi/commit/02c41597855bd3c1bed7174bfaea3bbe8b73770c))
+* **ssh:** support multi-session connections, persistent profile IDs, and refined CLI ([fbe2428](https://github.com/devloom1024/tavi/commit/fbe2428a772827470912da589a2654b268302d4f))
+
+
+### Bug Fixes
+
+* complete SSH forwarding and session cleanup ([707d34f](https://github.com/devloom1024/tavi/commit/707d34ff3884ac94c46dc3f611bb13c591234037))
+* complete SSH lifecycle contract implementation ([186e28f](https://github.com/devloom1024/tavi/commit/186e28f82eb5ac4032c84e9ed02731ba43848380))
+* complete SSH worker lifecycle semantics ([cfb584b](https://github.com/devloom1024/tavi/commit/cfb584b1fa5d3e41e0fa8118bbe24e7d29867d93))
+* handle MCP worker path aliases and IPC deadlines ([63f7cbe](https://github.com/devloom1024/tavi/commit/63f7cbec08203d3167a1b5621d4b22aba5b364af))
+* handle missing default SSH and MCP configs ([64f323a](https://github.com/devloom1024/tavi/commit/64f323a7704f7ea93a528388df86b42708b35fa2))
+* harden SSH attach cancellation and forwarding ([bbeb39e](https://github.com/devloom1024/tavi/commit/bbeb39e7558124b7e423dd0f73ad446ee34e01dc))
+* harden ssh session runtime ([7dc76af](https://github.com/devloom1024/tavi/commit/7dc76afb11eb89dc04e2085e79252960c86d93f5))
+* make SSH sessions persistent and secure ([2e449af](https://github.com/devloom1024/tavi/commit/2e449af8a7eeb805bbe17e0f33bff866a3ba6408))
+* **mcp:** narrow worker identity environment fingerprinting ([1c3077c](https://github.com/devloom1024/tavi/commit/1c3077cdb180b09ee644bc307bfe48e8f0c1947a))
+* resolve cross-platform CI test failures ([048e7b5](https://github.com/devloom1024/tavi/commit/048e7b50e5591dcf480471c80f24fe4602eb9930))
+* reuse stdio MCP workers across caller directories ([e1676d3](https://github.com/devloom1024/tavi/commit/e1676d391c1348e5c65a43275a7f8a0c81b08f74))
+* satisfy executable SSH contract coverage ([1368080](https://github.com/devloom1024/tavi/commit/1368080d792adc56a4a4b73d606610c529fbb553))
+
+## Changelog
+
 ## 未发布
 
 Tavi 首版提供面向 agent 和终端用户的跨平台命令行工具集。
