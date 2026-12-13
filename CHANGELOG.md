@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.5.0](https://github.com/devloom1024/tavi/compare/v0.4.0...v0.5.0) (2026-12-13)
+
+
+### Features
+
+* initial Tavi MVP ([199c1e4](https://github.com/devloom1024/tavi/commit/199c1e435ff4facd42b25d36379d0de6d9acc368))
+
+
+### Bug Fixes
+
+* handle MCP worker path aliases and IPC deadlines ([63f7cbe](https://github.com/devloom1024/tavi/commit/63f7cbec08203d3167a1b5621d4b22aba5b364af))
+* reuse stdio MCP workers across caller directories ([e1676d3](https://github.com/devloom1024/tavi/commit/e1676d391c1348e5c65a43275a7f8a0c81b08f74))
+
+## Changelog
+
 ## 未发布
 
 Tavi 首版提供面向 agent 和终端用户的跨平台命令行工具集。
