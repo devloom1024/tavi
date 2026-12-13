@@ -268,8 +268,8 @@ func (c *Config) Resolve(name string) (Resolved, error) {
 		}
 	}
 	env := map[string]string{}
-	// HTTP proxy and certificate settings also affect a remote connection.
-	// Fingerprint the complete inherited snapshot for both transports.
+	// Keep the inherited environment (except TAVI_LANG) for launching the worker
+	// or stdio server; Resolved.Key narrows what participates in identity.
 	for _, entry := range os.Environ() {
 		key, value, ok := strings.Cut(entry, "=")
 		if ok && envKey(key) != envKey("TAVI_LANG") {
@@ -345,7 +345,65 @@ func (r Resolved) Key(binary string) string {
 	if s, e := os.Stat(binary); e == nil {
 		stamp = fmt.Sprintf("%d/%d", s.Size(), s.ModTime().UnixNano())
 	}
-	return digest([]any{ClientVersion, binary, stamp, r})
+	normalized := r
+	normalized.Environment = r.fingerprintEnvironment()
+	return digest([]any{ClientVersion, binary, stamp, normalized})
+}
+
+func (r Resolved) fingerprintEnvironment() []string {
+	if len(r.Environment) == 0 {
+		return nil
+	}
+	env := make([]string, 0, len(r.Environment))
+	if r.Server.URL != "" {
+		// Remote HTTP connections only depend on transport proxy/TLS settings
+		// from the inherited environment; URL and headers are already expanded.
+		for _, entry := range r.Environment {
+			key, _, ok := strings.Cut(entry, "=")
+			if ok && isHTTPTransportEnv(key) {
+				env = append(env, entry)
+			}
+		}
+		sort.Strings(env)
+		return env
+	}
+	// Stdio servers inherit the environment, so keep all variables except
+	// volatile shell, terminal, and per-invocation agent bookkeeping metadata.
+	// Any explicit override in Server.Env is already hashed in r.Server.
+	for _, entry := range r.Environment {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok || isVolatileEnv(key) {
+			continue
+		}
+		env = append(env, entry)
+	}
+	sort.Strings(env)
+	return env
+}
+
+func isHTTPTransportEnv(key string) bool {
+	switch strings.ToUpper(key) {
+	case "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+		"SSL_CERT_FILE", "SSL_CERT_DIR", "GODEBUG":
+		return true
+	default:
+		return false
+	}
+}
+
+func isVolatileEnv(key string) bool {
+	switch strings.ToUpper(key) {
+	case "_", "SHLVL", "OLDPWD", "PWD",
+		"TAVI_LANG", "TAVI_REQUEST_ID",
+		"TERM_SESSION_ID", "ITERM_SESSION_ID", "WT_SESSION", "TMUX_PANE", "WINDOWID", "KONSOLE_DBUS_SESSION",
+		"ANTIGRAVITY_SOURCE_METADATA", "ANTIGRAVITY_TRAJECTORY_ID", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_CSRF_TOKEN",
+		"KETTU_MCP_SESSION",
+		"CODEX_THREAD_ID", "CODEX_TURN_ID",
+		"CLAUDE_SESSION_ID", "CURSOR_TRACE_ID":
+		return true
+	default:
+		return false
+	}
 }
 func ParseArguments(reader io.Reader) (json.RawMessage, error) {
 	data, err := io.ReadAll(io.LimitReader(reader, MaxMessage+1))

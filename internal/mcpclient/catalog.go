@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 )
 
@@ -34,18 +33,6 @@ func catalogPath(r Resolved, binary string) string {
 	if r.CatalogDir == "" {
 		return ""
 	}
-	// Shell bookkeeping can differ between consecutive invocations of the
-	// same configuration. Keep connection inputs, including inherited auth.
-	env := make([]string, 0, len(r.Environment))
-	for _, entry := range r.Environment {
-		key, _, _ := strings.Cut(entry, "=")
-		switch strings.ToUpper(key) {
-		case "_", "SHLVL", "OLDPWD", "PWD":
-			continue
-		}
-		env = append(env, entry)
-	}
-	r.Environment = env
 	return filepath.Join(r.CatalogDir, r.Key(binary)+".json")
 }
 

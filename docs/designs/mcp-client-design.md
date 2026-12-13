@@ -38,7 +38,7 @@ MCP 不使用 Maven 的配置解析或 `Prepare -> exec.Cmd` 执行接口，也�
 
 文件格式、选择优先级、cwd 与输入规则集中维护在 [使用说明](../guides/mcp.md#配置文件)。选择一份文件，不隐式合并；只在访问目标 Server 时展开其配置。Maven 的 TOML 配置不承载 MCP 字段。
 
-worker 身份摘要包括项目、配置文件、Server、有效 cwd、展开后的连接配置、继承及覆盖的环境，以及当前可执行文件版本信息。状态文件不包含展开后的认证信息；worker bootstrap 经继承 stdin 传递，不进入 argv。
+worker 身份摘要包括项目、配置文件、Server、有效 cwd、展开后的连接配置、有效环境指纹，以及当前可执行文件版本信息。其中远程 Streamable HTTP 连接仅对代理与 TLS 证书相关环境变量（如 `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY`、`ALL_PROXY`、`SSL_CERT_FILE`、`SSL_CERT_DIR`、`GODEBUG`）计算环境指纹（URL 与请求头已在展开后直接参与摘要）；本地 stdio 连接保留继承环境，但排除易变的 shell/终端/Agent 会话元数据（如 `_`、`SHLVL`、`OLDPWD`、`PWD`、终端或 Agent 会话标识与 `TAVI_REQUEST_ID`），显式配置在 Server `env` 中的覆盖值仍正常参与身份计算。状态文件不包含展开后的认证信息；worker bootstrap 经继承 stdin 传递，不进入 argv。
 
 界面语言覆盖 `TAVI_LANG` 从自动继承的环境中排除，因此它不进入默认 stdio 子进程环境或连接指纹。显式 Server env 或参数引用仍正常参与身份计算。worker 和 IPC 的消息保持原始形式，由每次 CLI 的 Translator 在文本展示端渲染，JSON 输出不受影响。
 

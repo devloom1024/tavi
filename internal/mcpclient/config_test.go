@@ -179,3 +179,124 @@ func TestResolvedIdentityIncludesProjectCwdAndEnvironment(t *testing.T) {
 		t.Fatal("HTTP credential not fingerprinted")
 	}
 }
+
+func TestHTTPIdentityFingerprintsOnlyTransportEnvAndExpandedConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.mcp.json")
+	put(t, path, `{"mcpServers":{"remote":{"url":"https://example.com/mcp","headers":{"Authorization":"Bearer ${MCP_HTTP_TEST_TOKEN}"}}}}`)
+	t.Setenv("MCP_HTTP_TEST_TOKEN", "token-1")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("SSL_CERT_FILE", "")
+	t.Setenv("ANTIGRAVITY_SOURCE_METADATA", "turn-1")
+	t.Setenv("UNRELATED_SESSION_VAR", "session-1")
+
+	cfg, err := LoadConfig(path, dir, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := cfg.Resolve("remote")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Changing unrelated and per-invocation env vars must preserve worker and catalog keys.
+	t.Setenv("ANTIGRAVITY_SOURCE_METADATA", "turn-2")
+	t.Setenv("UNRELATED_SESSION_VAR", "session-2")
+	same, err := cfg.Resolve("remote")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base.Key("bin") != same.Key("bin") {
+		t.Fatal("unrelated env invalidated HTTP worker key")
+	}
+	if catalogPath(base, "bin") != catalogPath(same, "bin") {
+		t.Fatal("unrelated env invalidated HTTP catalog path")
+	}
+
+	// Changing proxy or TLS cert env vars must invalidate the HTTP worker key.
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:8080")
+	proxied, err := cfg.Resolve("remote")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base.Key("bin") == proxied.Key("bin") {
+		t.Fatal("HTTPS_PROXY not fingerprinted for HTTP server")
+	}
+	t.Setenv("HTTPS_PROXY", "")
+
+	t.Setenv("SSL_CERT_FILE", "/tmp/custom-ca.pem")
+	customCA, err := cfg.Resolve("remote")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base.Key("bin") == customCA.Key("bin") {
+		t.Fatal("SSL_CERT_FILE not fingerprinted for HTTP server")
+	}
+	t.Setenv("SSL_CERT_FILE", "")
+
+	// Changing an env var referenced by expanded headers must still invalidate the key.
+	t.Setenv("MCP_HTTP_TEST_TOKEN", "token-2")
+	reauthed, err := cfg.Resolve("remote")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base.Key("bin") == reauthed.Key("bin") {
+		t.Fatal("expanded HTTP header token not fingerprinted")
+	}
+}
+
+func TestStdioIdentityIgnoresVolatileSessionEnvButKeepsRuntimeEnv(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.mcp.json")
+	put(t, path, `{"mcpServers":{"local":{"command":"node"}}}`)
+	t.Setenv("APP_RUNTIME_FLAG", "v1")
+	t.Setenv("SHLVL", "1")
+	t.Setenv("OLDPWD", "/tmp/a")
+	t.Setenv("TERM_SESSION_ID", "term-a")
+	t.Setenv("ANTIGRAVITY_SOURCE_METADATA", "meta-a")
+	t.Setenv("TAVI_REQUEST_ID", "req-a")
+	t.Setenv("KETTU_MCP_SESSION", "kettu-a")
+
+	cfg, err := LoadConfig(path, dir, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := cfg.Resolve("local")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("SHLVL", "3")
+	t.Setenv("OLDPWD", "/tmp/b")
+	t.Setenv("TERM_SESSION_ID", "term-b")
+	t.Setenv("ANTIGRAVITY_SOURCE_METADATA", "meta-b")
+	t.Setenv("TAVI_REQUEST_ID", "req-b")
+	t.Setenv("KETTU_MCP_SESSION", "kettu-b")
+	same, err := cfg.Resolve("local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base.Key("bin") != same.Key("bin") {
+		t.Fatal("volatile shell/agent env invalidated stdio worker key")
+	}
+	if catalogPath(base, "bin") != catalogPath(same, "bin") {
+		t.Fatal("volatile shell/agent env invalidated stdio catalog path")
+	}
+
+	// Non-volatile inherited runtime env must still invalidate stdio worker identity.
+	t.Setenv("APP_RUNTIME_FLAG", "v2")
+	changed, err := cfg.Resolve("local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base.Key("bin") == changed.Key("bin") {
+		t.Fatal("runtime env change did not invalidate stdio worker key")
+	}
+
+	// Explicit server.env override must still invalidate even for a volatile key.
+	explicit := base
+	explicit.Server.Env = map[string]string{"SHLVL": "9"}
+	if base.Key("bin") == explicit.Key("bin") {
+		t.Fatal("explicit server env override not fingerprinted")
+	}
+}
