@@ -75,6 +75,7 @@ func newSSHCommand() *cobra.Command {
 	}
 
 	// 1. Profile and group management.
+	var listGroup string
 	list := &cobra.Command{
 		Use:   "list",
 		Short: "List saved SSH profiles",
@@ -84,15 +85,37 @@ func newSSHCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			var entries []sshclient.ProfileEntry
+			var normalizedGroup string
+			if cmd.Flags().Changed("group") {
+				normalizedGroup, err = sshclient.ValidateGroupName(listGroup)
+				if err != nil {
+					return err
+				}
+				entries, err = cfg.EntriesInGroup(normalizedGroup)
+				if err != nil {
+					return err
+				}
+			} else {
+				entries = cfg.Entries()
+			}
 			m := sshclient.NewRuntimeManager(cfg, nil, runtimeDir, "")
 			sessions, stateErr := m.ActiveSessions(cmd.Context(), "")
+			if normalizedGroup != "" {
+				filtered := make([]sshclient.State, 0, len(sessions))
+				for _, s := range sessions {
+					if sshclient.MatchGroupPrefix(s.Profile, normalizedGroup) {
+						filtered = append(filtered, s)
+					}
+				}
+				sessions = filtered
+			}
 			counts := map[string]int{}
 			for _, s := range sessions {
 				if s.Status != sshclient.StatusStopped {
 					counts[s.Profile]++
 				}
 			}
-			entries := cfg.Entries()
 			if jsonMode {
 				type profileRow struct {
 					ID             int    `json:"id"`
@@ -122,12 +145,20 @@ func newSSHCommand() *cobra.Command {
 				}
 				return stateErr
 			}
+			if len(entries) == 0 && normalizedGroup != "" {
+				_, err := fmt.Fprintf(cmd.OutOrStdout(), "No SSH profiles in group %s.\n", normalizedGroup)
+				if err != nil {
+					return err
+				}
+				return stateErr
+			}
 			if err := renderProfilesTable(cmd.OutOrStdout(), entries, counts); err != nil {
 				return err
 			}
 			return stateErr
 		},
 	}
+	list.Flags().StringVar(&listGroup, "group", "", "filter profiles by group prefix")
 	root.AddCommand(list)
 
 	var psProfile string
@@ -192,12 +223,15 @@ func newSSHCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cfg.Groups[args[0]] = sshclient.Group{}
+			group, err := cfg.AddGroup(args[0])
+			if err != nil {
+				return err
+			}
 			if err := cfg.Save(); err != nil {
 				return err
 			}
 			if jsonMode {
-				return outputJSON(cmd, map[string]any{"group": args[0]})
+				return outputJSON(cmd, map[string]any{"group": group})
 			}
 			return nil
 		},

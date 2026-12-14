@@ -82,9 +82,8 @@ func (p Profile) withDefaults() Profile {
 	return p
 }
 func (p Profile) validate(name string) error {
-	parts := strings.Split(NormalizeName(name), "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || strings.ContainsAny(name, "\\") {
-		return sshError(CodeConfigInvalid, "name must be group/name", 2, nil)
+	if _, _, ok := SplitProfileName(name); !ok {
+		return sshError(CodeConfigInvalid, "name must be group/name (supports nested groups like a/b/name)", 2, nil)
 	}
 	if strings.TrimSpace(p.Host) == "" {
 		return sshError(CodeConfigInvalid, "host is required", 2, nil)
@@ -125,6 +124,57 @@ func (p Profile) validate(name string) error {
 }
 func NormalizeName(name string) string {
 	return strings.Trim(strings.Join(strings.FieldsFunc(name, func(r rune) bool { return r == '/' }), "/"), "/")
+}
+
+// ValidateGroupName validates and normalizes a single- or multi-level group path
+// (e.g. "production" or "test/b-end").
+func ValidateGroupName(name string) (string, error) {
+	if strings.ContainsAny(name, "\\") {
+		return "", sshError(CodeConfigInvalid, "invalid group name", 2, nil)
+	}
+	norm := NormalizeName(name)
+	if norm == "" {
+		return "", sshError(CodeConfigInvalid, "group name is required", 2, nil)
+	}
+	for _, part := range strings.Split(norm, "/") {
+		if strings.TrimSpace(part) == "" {
+			return "", sshError(CodeConfigInvalid, "invalid group name", 2, nil)
+		}
+	}
+	return norm, nil
+}
+
+// SplitProfileName splits a profile path into its (possibly nested) group path
+// and leaf connection name.
+func SplitProfileName(name string) (group, leaf string, ok bool) {
+	if strings.ContainsAny(name, "\\") {
+		return "", "", false
+	}
+	norm := NormalizeName(name)
+	parts := strings.Split(norm, "/")
+	if len(parts) < 2 {
+		return "", "", false
+	}
+	for _, part := range parts {
+		if strings.TrimSpace(part) == "" {
+			return "", "", false
+		}
+	}
+	return strings.Join(parts[:len(parts)-1], "/"), parts[len(parts)-1], true
+}
+
+// MatchGroupPrefix reports whether profileName belongs to groupPrefix or any of its subgroups.
+// Matching is performed on "/" segment boundaries so "test" matches "test/a/1" but not "test2/a/1".
+func MatchGroupPrefix(profileName, groupPrefix string) bool {
+	prefix := NormalizeName(groupPrefix)
+	if prefix == "" {
+		return true
+	}
+	group, _, ok := SplitProfileName(profileName)
+	if !ok {
+		return false
+	}
+	return group == prefix || strings.HasPrefix(group, prefix+"/")
 }
 func DefaultPath(home string) (string, error) {
 	path := config.UserPath(home, filepath.Join("ssh", "config.toml"))
@@ -180,7 +230,9 @@ func decodeTOML(data []byte, c *Config) error {
 		}
 	}
 	if groups, ok := doc["groups"]; ok {
-		decodeGroups(groups, c)
+		if err := decodeGroups(groups, c); err != nil {
+			return err
+		}
 	}
 	if connections, ok := doc["connections"]; ok {
 		decodeConnections(connections, c)
@@ -203,36 +255,45 @@ func decodeTOML(data []byte, c *Config) error {
 	}
 	return nil
 }
-func decodeGroups(value any, c *Config) {
+func decodeGroups(value any, c *Config) error {
 	switch x := value.(type) {
 	case map[string]any:
 		for name, raw := range x {
+			norm, err := ValidateGroupName(name)
+			if err != nil {
+				return err
+			}
 			row, _ := raw.(map[string]any)
 			g := Group{}
 			if a, ok := row["connections"].([]any); ok {
 				for _, v := range a {
 					if s, ok := v.(string); ok {
-						g.Connections = append(g.Connections, s)
+						g.Connections = append(g.Connections, NormalizeName(s))
 					}
 				}
 			}
-			c.Groups[name] = g
+			c.Groups[norm] = g
 		}
 	case []map[string]any:
 		for _, row := range x {
 			if name, ok := row["name"].(string); ok {
+				norm, err := ValidateGroupName(name)
+				if err != nil {
+					return err
+				}
 				g := Group{}
 				if a, ok := row["connections"].([]any); ok {
 					for _, v := range a {
 						if s, ok := v.(string); ok {
-							g.Connections = append(g.Connections, s)
+							g.Connections = append(g.Connections, NormalizeName(s))
 						}
 					}
 				}
-				c.Groups[name] = g
+				c.Groups[norm] = g
 			}
 		}
 	}
+	return nil
 }
 func decodeConnections(value any, c *Config) {
 	switch x := value.(type) {
@@ -348,6 +409,11 @@ func (c *Config) Validate() error {
 	if err := c.ensureIDs(); err != nil {
 		return err
 	}
+	for name := range c.Groups {
+		if _, err := ValidateGroupName(name); err != nil {
+			return err
+		}
+	}
 	for name, p := range c.Connections {
 		if err := p.withDefaults().validate(NormalizeName(name)); err != nil {
 			return err
@@ -398,8 +464,8 @@ func encodeTOML(c *Config) []byte {
 	for _, entry := range c.Entries() {
 		name := entry.Name
 		p := entry.Profile
-		parts := strings.SplitN(name, "/", 2)
-		fmt.Fprintf(&b, "[[connections]]\nid = %d\ngroup = %q\nname = %q\nhost = %q\nport = %d\nuser = %q\n", p.ID, parts[0], parts[1], p.Host, p.Port, p.User)
+		group, leaf, _ := SplitProfileName(name)
+		fmt.Fprintf(&b, "[[connections]]\nid = %d\ngroup = %q\nname = %q\nhost = %q\nport = %d\nuser = %q\n", p.ID, group, leaf, p.Host, p.Port, p.User)
 		if p.Auth != "" {
 			fmt.Fprintf(&b, "auth = %q\n", p.Auth)
 		}
@@ -521,6 +587,22 @@ func (c *Config) Entries() []ProfileEntry {
 	return out
 }
 
+// EntriesInGroup returns profiles belonging to groupPrefix or any nested subgroup under it.
+func (c *Config) EntriesInGroup(groupPrefix string) ([]ProfileEntry, error) {
+	norm, err := ValidateGroupName(groupPrefix)
+	if err != nil {
+		return nil, err
+	}
+	all := c.Entries()
+	out := make([]ProfileEntry, 0, len(all))
+	for _, e := range all {
+		if MatchGroupPrefix(e.Name, norm) {
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
 func (c *Config) ResolveName(ref string) (string, error) {
 	if c == nil {
 		return "", sshError(CodeProfileNotFound, "SSH profile not found: "+ref, 2, nil)
@@ -558,6 +640,20 @@ func (c *Config) Profile(name string) (Profile, error) {
 	return p, err
 }
 
+func (c *Config) AddGroup(name string) (string, error) {
+	norm, err := ValidateGroupName(name)
+	if err != nil {
+		return "", err
+	}
+	if c.Groups == nil {
+		c.Groups = map[string]Group{}
+	}
+	if _, ok := c.Groups[norm]; !ok {
+		c.Groups[norm] = Group{}
+	}
+	return norm, nil
+}
+
 func (c *Config) Add(name string, p Profile) error {
 	name = NormalizeName(name)
 	p = p.withDefaults()
@@ -590,7 +686,7 @@ func (c *Config) Add(name string, p Profile) error {
 		}
 	}
 	c.Connections[name] = p
-	group := strings.Split(name, "/")[0]
+	group, _, _ := SplitProfileName(name)
 	if _, ok := c.Groups[group]; !ok {
 		c.Groups[group] = Group{}
 	}
@@ -604,7 +700,7 @@ func (c *Config) Remove(ref string) error {
 		return err
 	}
 	delete(c.Connections, name)
-	group := strings.Split(name, "/")[0]
+	group, _, _ := SplitProfileName(name)
 	if g, ok := c.Groups[group]; ok {
 		next := g.Connections[:0]
 		for _, member := range g.Connections {

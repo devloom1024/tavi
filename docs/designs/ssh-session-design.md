@@ -18,7 +18,7 @@ Tavi 增加原生 SSH 客户端、持久化连接配置、会话生命周期和�
 
 连接配置和运行会话分开管理。
 
-连接配置（Profile）描述用户想连接到哪里以及如何认证，具备持久化自增数字 ID（`1, 2, 3...`，删除后不复用）和分组路径名（`group/name`，例如 `production/api`）。运行会话（Session）表示一次实际建立的 SSH 连接，拥有独立的随机 Session ID 以及可选的人类可读别名（`--name`）。
+连接配置（Profile）描述用户想连接到哪里以及如何认证，具备持久化自增数字 ID（`1, 2, 3...`，删除后不复用）和分组路径名（`group/name`，支持多级分组，例如 `production/api` 或 `测试/B端/109`）。运行会话（Session）表示一次实际建立的 SSH 连接，拥有独立的随机 Session ID 以及可选的人类可读别名（`--name`）。
 
 同一个连接配置默认允许建立多个独立的并行会话（各自独立 Session Worker 和 `*ssh.Client`，故障隔离），多个会话共享 Credential Broker 的内存凭据缓存。单条会话内部继续复用连接执行远程命令、端口转发和后续 SFTP。连接复用（类似 OpenSSH `ControlMaster`）保留为后续可选能力。
 
@@ -37,12 +37,12 @@ flowchart LR
 
 命令采用扁平风格，并严格区分两类位置参数：
 
-- `<profile>`：永远指连接配置，支持持久化自增数字 ID（如 `1`）或 `group/name` 路径名（如 `production/api`）。
+- `<profile>`：永远指连接配置，支持持久化自增数字 ID（如 `1`）或分组路径名（支持单级或多级分组，如 `production/api`、`测试/B端/109`）。
 - `<session>`：永远指运行中的会话，支持完整 Session ID、唯一短 ID 前缀（如 `3f8a1c2d` 或 `3f`）或创建时通过 `--name` 指定的会话别名。
 - 需要按配置批量筛选会话时，使用显式选项 `--profile <profile>`。
 
 ~~~text
-tavi ssh list
+tavi ssh list [--group <group>]
 tavi ssh ps [--profile <profile>]
 tavi ssh start <profile> [--name <alias>] [--reuse] [--no-forward]
 tavi ssh connect <profile> [--name <alias>] [--no-forward]
@@ -57,7 +57,7 @@ tavi ssh kill <session> | --profile <profile>
 
 命令语义如下。
 
-- list 以表格展示所有连接配置（含持久化数字 ID、路径名、目标地址、认证方式、当前活跃会话数和备注）
+- list 以表格展示所有连接配置（含持久化数字 ID、路径名、目标地址、认证方式、当前活跃会话数和备注），支持 `--group` 按分组前缀过滤
 - ps 以表格展示运行中的会话（含 8 位短 Session ID、别名、所属配置、状态、运行时长、过期倒计时和 PID），支持 `--profile` 过滤
 - start 默认在后台新建独立会话并返回会话信息；仅在显式指定 `--reuse` 时复用已有活跃会话
 - connect 默认新建独立会话并立即附着交互式终端；远端正常 `exit` 退出 Shell 后自动停止并清理该会话，主动 detach 时保留后台运行

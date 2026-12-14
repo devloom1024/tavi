@@ -469,3 +469,80 @@ func TestSSHAmbiguousSelectionNonInteractiveAndInteractive(t *testing.T) {
 		t.Fatalf("interactive prompt did not list ambiguous candidates:\n%s", cancelOut.String())
 	}
 }
+
+func TestSSHNestedGroupCLIWorkflow(t *testing.T) {
+	runtimeDir := shortSSHRuntimeDir(t)
+	t.Setenv("TAVI_SSH_RUNTIME_DIR", runtimeDir)
+	configPath := filepath.Join(t.TempDir(), "config.toml")
+	run := func(args ...string) (string, error) {
+		root := newSSHCommand()
+		var out bytes.Buffer
+		root.SetOut(&out)
+		root.SetErr(&out)
+		_ = root.PersistentFlags().Set("config", configPath)
+		root.SetArgs(args)
+		err := root.Execute()
+		return out.String(), err
+	}
+
+	if out, err := run("group", "add", "测试/B端"); err != nil {
+		t.Fatalf("group add nested failed: out=%q err=%v", out, err)
+	}
+	if out, err := run("add", "测试/B端/109", "--host", "192.168.98.109", "--user", "ticket"); err != nil || !strings.Contains(out, "Added 测试/B端/109 (id: 1)") {
+		t.Fatalf("add nested profile failed: out=%q err=%v", out, err)
+	}
+	if out, err := run("group", "list"); err != nil || strings.TrimSpace(out) != "测试/B端" {
+		t.Fatalf("group list unexpected: out=%q err=%v", out, err)
+	}
+	if out, err := run("list"); err != nil || !strings.Contains(out, "测试/B端/109") || !strings.Contains(out, "ticket@192.168.98.109:22") {
+		t.Fatalf("list nested profile unexpected: out=%q err=%v", out, err)
+	}
+	if out, err := run("add", "测试/C端/110", "--host", "192.168.98.110", "--user", "ticket"); err != nil {
+		t.Fatalf("add second nested profile failed: out=%q err=%v", out, err)
+	}
+	if out, err := run("add", "测试2/B端/111", "--host", "192.168.98.111", "--user", "ticket"); err != nil {
+		t.Fatalf("add sibling prefix profile failed: out=%q err=%v", out, err)
+	}
+
+	// --group 测试 matches 测试/B端/109 and 测试/C端/110, but NOT 测试2/B端/111.
+	if out, err := run("list", "--group", "测试"); err != nil ||
+		!strings.Contains(out, "测试/B端/109") ||
+		!strings.Contains(out, "测试/C端/110") ||
+		strings.Contains(out, "测试2/B端/111") {
+		t.Fatalf("list --group 测试 unexpected: out=%q err=%v", out, err)
+	}
+	// --group 测试/B端 matches only 测试/B端/109 (JSON mode too).
+	if out, err := run("list", "--group", "测试/B端", "--json"); err != nil {
+		t.Fatalf("list --group 测试/B端 --json failed: out=%q err=%v", out, err)
+	} else {
+		var payload struct {
+			Profiles []struct {
+				Profile string `json:"profile"`
+			} `json:"profiles"`
+		}
+		if err := json.Unmarshal([]byte(out), &payload); err != nil || len(payload.Profiles) != 1 || payload.Profiles[0].Profile != "测试/B端/109" {
+			t.Fatalf("list --group 测试/B端 --json unexpected payload: out=%q err=%v", out, err)
+		}
+	}
+	// Empty match reports clear group-scoped message.
+	if out, err := run("list", "--group", "不存在"); err != nil || !strings.Contains(out, "No SSH profiles in group 不存在.") {
+		t.Fatalf("list --group 不存在 unexpected: out=%q err=%v", out, err)
+	}
+	// Invalid --group fails with CONFIG_INVALID.
+	if _, err := run("list", "--group", ""); err == nil || !strings.Contains(err.Error(), string(sshclient.CodeConfigInvalid)) {
+		t.Fatalf("list --group '' should fail with CONFIG_INVALID, got: %v", err)
+	}
+
+	if out, err := run("remove", "测试/B端/109"); err != nil {
+		t.Fatalf("remove nested profile failed: out=%q err=%v", out, err)
+	}
+	if out, err := run("remove", "测试/C端/110"); err != nil {
+		t.Fatalf("remove second nested profile failed: out=%q err=%v", out, err)
+	}
+	if out, err := run("remove", "测试2/B端/111"); err != nil {
+		t.Fatalf("remove third nested profile failed: out=%q err=%v", out, err)
+	}
+	if out, err := run("list"); err != nil || !strings.Contains(out, "No SSH profiles configured.") {
+		t.Fatalf("list after remove unexpected: out=%q err=%v", out, err)
+	}
+}

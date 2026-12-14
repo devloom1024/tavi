@@ -5,9 +5,136 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestConfigNestedGroupsRoundTripAndValidation(t *testing.T) {
+	// SplitProfileName and ValidateGroupName edge cases.
+	for _, tc := range []struct {
+		in    string
+		group string
+		leaf  string
+		ok    bool
+	}{
+		{"production/api", "production", "api", true},
+		{"测试/B端/109", "测试/B端", "109", true},
+		{"a/b/c/d", "a/b/c", "d", true},
+		{"//测试//B端//109//", "测试/B端", "109", true},
+		{"onlyname", "", "", false},
+		{"/onlyname/", "", "", false},
+		{"测试/ /109", "", "", false},
+		{"测试\\B端/109", "", "", false},
+	} {
+		g, l, ok := SplitProfileName(tc.in)
+		if ok != tc.ok || g != tc.group || l != tc.leaf {
+			t.Fatalf("SplitProfileName(%q) = (%q, %q, %v), want (%q, %q, %v)", tc.in, g, l, ok, tc.group, tc.leaf, tc.ok)
+		}
+	}
+
+	path := filepath.Join(t.TempDir(), "ssh", "config.toml")
+	cfg := &Config{Path: path, Groups: map[string]Group{}, Connections: map[string]Profile{}}
+
+	if err := cfg.Add("测试/B端/109", Profile{Host: "192.168.98.109", User: "ticket"}); err != nil {
+		t.Fatalf("add nested profile failed: %v", err)
+	}
+	if err := cfg.Add("a/b/c/db", Profile{Host: "10.0.0.5", User: "ops"}); err != nil {
+		t.Fatalf("add 4-segment profile failed: %v", err)
+	}
+	// Adding an existing nested group via AddGroup must normalize and preserve existing connections.
+	if norm, err := cfg.AddGroup("//测试//B端//"); err != nil || norm != "测试/B端" {
+		t.Fatalf("AddGroup normalized unexpectedly: norm=%q err=%v", norm, err)
+	}
+	if len(cfg.Groups["测试/B端"].Connections) != 1 || cfg.Groups["测试/B端"].Connections[0] != "测试/B端/109" {
+		t.Fatalf("AddGroup overwrote existing connections: %#v", cfg.Groups["测试/B端"])
+	}
+	if _, err := cfg.AddGroup("bad\\group"); err == nil {
+		t.Fatal("AddGroup accepted backslash group name")
+	}
+
+	if err := cfg.Save(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(raw)
+	if !strings.Contains(content, "group = \"测试/B端\"\nname = \"109\"") {
+		t.Fatalf("TOML did not serialize nested group and leaf name cleanly:\n%s", content)
+	}
+	if !strings.Contains(content, "group = \"a/b/c\"\nname = \"db\"") {
+		t.Fatalf("TOML did not serialize 3-level nested group cleanly:\n%s", content)
+	}
+
+	reloaded, err := LoadConfig(path, t.TempDir())
+	if err != nil {
+		t.Fatalf("reload nested config failed: %v", err)
+	}
+	if groups := reloaded.GroupsList(); len(groups) != 2 || groups[0] != "a/b/c" || groups[1] != "测试/B端" {
+		t.Fatalf("unexpected reloaded groups: %v", groups)
+	}
+	name, p, err := reloaded.ResolveProfile("测试/B端/109")
+	if err != nil || name != "测试/B端/109" || p.Host != "192.168.98.109" || p.ID != 1 {
+		t.Fatalf("resolve nested profile by name failed: name=%q p=%#v err=%v", name, p, err)
+	}
+	nameByID, _, err := reloaded.ResolveProfile("2")
+	if err != nil || nameByID != "a/b/c/db" {
+		t.Fatalf("resolve nested profile by ID failed: name=%q err=%v", nameByID, err)
+	}
+
+	if err := reloaded.Remove("测试/B端/109"); err != nil {
+		t.Fatalf("remove nested profile failed: %v", err)
+	}
+	if len(reloaded.Groups["测试/B端"].Connections) != 0 {
+		t.Fatalf("nested group connections not cleaned on remove: %#v", reloaded.Groups["测试/B端"])
+	}
+}
+
+func TestConfigEntriesInGroupPrefixBoundary(t *testing.T) {
+	cfg := &Config{Groups: map[string]Group{}, Connections: map[string]Profile{}}
+	for _, name := range []string{
+		"测试/B端/109",
+		"测试/B端/子组/110",
+		"测试/C端/111",
+		"测试/B端2/112",
+		"测试2/A端/113",
+		"prod/api",
+	} {
+		if err := cfg.Add(name, Profile{Host: "10.0.0.1", User: "u"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	gotRoot, err := cfg.EntriesInGroup("//测试/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotRoot) != 4 {
+		t.Fatalf("EntriesInGroup(测试) got %d entries, want 4: %#v", len(gotRoot), gotRoot)
+	}
+	for _, e := range gotRoot {
+		if strings.HasPrefix(e.Name, "测试2/") || strings.HasPrefix(e.Name, "prod/") {
+			t.Fatalf("EntriesInGroup(测试) leaked unrelated profile: %s", e.Name)
+		}
+	}
+
+	gotSub, err := cfg.EntriesInGroup("测试/B端")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotSub) != 2 || gotSub[0].Name != "测试/B端/109" || gotSub[1].Name != "测试/B端/子组/110" {
+		t.Fatalf("EntriesInGroup(测试/B端) unexpected entries: %#v", gotSub)
+	}
+
+	if _, err := cfg.EntriesInGroup("bad\\group"); err == nil {
+		t.Fatal("EntriesInGroup accepted invalid backslash group")
+	}
+	if _, err := cfg.EntriesInGroup("   "); err == nil {
+		t.Fatal("EntriesInGroup accepted blank group")
+	}
+}
 
 func TestConfigPersistentProfileIDsNeverDriftOrReuse(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ssh", "config.toml")
