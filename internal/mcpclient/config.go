@@ -23,6 +23,15 @@ import (
 const MaxMessage = 16 * 1024 * 1024
 const ClientVersion = "mcp-client-3"
 
+type OAuthConfig struct {
+	Enabled                  *bool    `json:"enabled,omitempty"`
+	ClientID                 string   `json:"clientId,omitempty"`
+	ClientSecret             string   `json:"clientSecret,omitempty"`
+	ClientIDMetadataDocument string   `json:"clientIdMetadataDocument,omitempty"`
+	Scopes                   []string `json:"scopes,omitempty"`
+	CallbackPort             int      `json:"callbackPort,omitempty"`
+}
+
 type ServerConfig struct {
 	Profile       string            `json:"profile,omitempty"`
 	Command       string            `json:"command,omitempty"`
@@ -31,6 +40,7 @@ type ServerConfig struct {
 	Env           map[string]string `json:"env,omitempty"`
 	URL           string            `json:"url,omitempty"`
 	Headers       map[string]string `json:"headers,omitempty"`
+	OAuth         *OAuthConfig      `json:"oauth,omitempty"`
 	AllowedTools  []string          `json:"allowedTools,omitempty"`
 	DisabledTools []string          `json:"disabledTools,omitempty"`
 	IdleTimeout   string            `json:"idleTimeout,omitempty"`
@@ -52,6 +62,7 @@ type Resolved struct {
 	Environment   []string      `json:"environment,omitempty"`
 	Idle          time.Duration `json:"idle"`
 	CatalogDir    string        `json:"catalogDir,omitempty"`
+	OAuthDir      string        `json:"oauthDir,omitempty"`
 	SkillRevision string        `json:"skillRevision,omitempty"`
 }
 
@@ -204,10 +215,35 @@ func (c *Config) Resolve(name string) (Resolved, error) {
 			}
 		}
 	}
+	if server.OAuth != nil {
+		oauthCfg := *server.OAuth
+		for _, v := range []*string{&oauthCfg.ClientID, &oauthCfg.ClientSecret, &oauthCfg.ClientIDMetadataDocument} {
+			*v, err = expand(*v)
+			if err != nil {
+				return Resolved{}, err
+			}
+		}
+		if len(oauthCfg.Scopes) > 0 {
+			scopes := make([]string, 0, len(oauthCfg.Scopes))
+			for _, s := range oauthCfg.Scopes {
+				expanded, err := expand(s)
+				if err != nil {
+					return Resolved{}, err
+				}
+				expanded = strings.TrimSpace(expanded)
+				if expanded == "" || strings.ContainsAny(expanded, " \t\r\n") {
+					return Resolved{}, failure("CONFIG_INVALID", "oauth scopes must be non-empty tokens without whitespace", 2)
+				}
+				scopes = append(scopes, expanded)
+			}
+			oauthCfg.Scopes = scopes
+		}
+		server.OAuth = &oauthCfg
+	}
 	var skillRevision string
 	if server.Profile != "" {
-		if server.Command != "" || server.URL != "" || len(server.Args) > 0 || len(server.Env) > 0 || len(server.Headers) > 0 {
-			return Resolved{}, failure("CONFIG_INVALID", "a profile reference cannot specify command, url, args, env or headers: "+name, 2)
+		if server.Command != "" || server.URL != "" || len(server.Args) > 0 || len(server.Env) > 0 || len(server.Headers) > 0 || server.OAuth != nil {
+			return Resolved{}, failure("CONFIG_INVALID", "a profile reference cannot specify command, url, args, env, headers or oauth: "+name, 2)
 		}
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -241,8 +277,16 @@ func (c *Config) Resolve(name string) (Resolved, error) {
 		if len(server.Args) > 0 || len(server.Env) > 0 || server.Cwd != "" {
 			return Resolved{}, failure("CONFIG_INVALID", "HTTP server cannot specify args/env/cwd", 2)
 		}
-	} else if len(server.Headers) > 0 {
-		return Resolved{}, failure("CONFIG_INVALID", "stdio server cannot specify headers", 2)
+		if err = validateOAuthConfig(server); err != nil {
+			return Resolved{}, err
+		}
+	} else {
+		if len(server.Headers) > 0 {
+			return Resolved{}, failure("CONFIG_INVALID", "stdio server cannot specify headers", 2)
+		}
+		if server.OAuth != nil {
+			return Resolved{}, failure("CONFIG_INVALID", "stdio server cannot specify oauth", 2)
+		}
 	}
 	if server.Cwd == "" {
 		server.Cwd = c.Dir
@@ -288,7 +332,54 @@ func (c *Config) Resolve(name string) (Resolved, error) {
 		environment = append(environment, k+"="+v)
 	}
 	sort.Strings(environment)
-	return Resolved{Name: name, ConfigPath: c.Path, Project: c.Project, Server: server, Environment: environment, Idle: idle, CatalogDir: hostCatalogDir(), SkillRevision: skillRevision}, nil
+	return Resolved{Name: name, ConfigPath: c.Path, Project: c.Project, Server: server, Environment: environment, Idle: idle, CatalogDir: hostCatalogDir(), OAuthDir: hostOAuthDir(), SkillRevision: skillRevision}, nil
+}
+
+func hasAuthorizationHeader(headers map[string]string) bool {
+	for k := range headers {
+		if strings.EqualFold(strings.TrimSpace(k), "Authorization") {
+			return true
+		}
+	}
+	return false
+}
+
+func validateOAuthConfig(server ServerConfig) error {
+	if server.OAuth == nil {
+		return nil
+	}
+	cfg := server.OAuth
+	if cfg.CallbackPort < 0 || cfg.CallbackPort > 65535 {
+		return failure("CONFIG_INVALID", "oauth callbackPort must be between 0 and 65535", 2)
+	}
+	if cfg.ClientSecret != "" && cfg.ClientID == "" {
+		return failure("CONFIG_INVALID", "oauth clientSecret requires clientId", 2)
+	}
+	if cfg.ClientIDMetadataDocument != "" {
+		u, err := url.Parse(cfg.ClientIDMetadataDocument)
+		if err != nil || u.Scheme != "https" || u.Host == "" || u.Path == "" || u.Path == "/" || u.User != nil || u.Fragment != "" {
+			return failure("CONFIG_INVALID", "oauth clientIdMetadataDocument must be a non-root HTTPS URL", 2)
+		}
+	}
+	enabled := cfg.Enabled == nil || *cfg.Enabled
+	if enabled && hasAuthorizationHeader(server.Headers) {
+		return failure("CONFIG_INVALID", "HTTP server cannot configure both Authorization header and oauth", 2)
+	}
+	return nil
+}
+
+func (r Resolved) HasStaticAuthorization() bool {
+	return hasAuthorizationHeader(r.Server.Headers)
+}
+
+func (r Resolved) OAuthEnabled() bool {
+	if r.Server.URL == "" || r.HasStaticAuthorization() {
+		return false
+	}
+	if r.Server.OAuth != nil && r.Server.OAuth.Enabled != nil {
+		return *r.Server.OAuth.Enabled
+	}
+	return true
 }
 func validatePatterns(lists ...[]string) error {
 	for _, list := range lists {

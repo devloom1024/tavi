@@ -27,6 +27,12 @@ var diagnosticPatterns = []struct {
 	{regexp.MustCompile(`^unknown server ("(?:[^"\\]|\\.)*"); available: ([\s\S]*)$`), "unknown server %s; available: %s"},
 	{regexp.MustCompile(`^configuration ("(?:[^"\\]|\\.)*") exceeds 16 MiB$`), "configuration %s exceeds 16 MiB"},
 	{regexp.MustCompile(`^configuration ("(?:[^"\\]|\\.)*"): expected JSON object with mcpServers object$`), "configuration %s: expected JSON object with mcpServers object"},
+	{regexp.MustCompile(`^a profile reference cannot specify command, url, args, env, headers or oauth: (.+)$`), "a profile reference cannot specify command, url, args, env, headers or oauth: %s"},
+	{regexp.MustCompile(`^MCP server ("(?:[^"\\]|\\.)*") requires OAuth authentication; run: tavi mcp auth login (.+)$`), "MCP server %s requires OAuth authentication; run: tavi mcp auth login %s"},
+	{regexp.MustCompile(`^MCP server ("(?:[^"\\]|\\.)*") requires additional OAuth scopes; run: tavi mcp auth login (.+) --force$`), "MCP server %s requires additional OAuth scopes; run: tavi mcp auth login %s --force"},
+	{regexp.MustCompile(`^OAuth login failed: ([\s\S]+)$`), "OAuth login failed: %s"},
+	{regexp.MustCompile(`^invalid OAuth configuration: ([\s\S]+)$`), "invalid OAuth configuration: %s"},
+	{regexp.MustCompile(`^cannot start local OAuth callback listener: ([\s\S]+)$`), "cannot start local OAuth callback listener: %s"},
 }
 
 func (t Translator) Diagnostic(message string) string {

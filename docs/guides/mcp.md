@@ -72,7 +72,11 @@ Windows 支持常见 `.cmd` / `.bat` 启动器，但参数或脚本路径包含�
 
 ### Streamable HTTP 字段
 
-支持 `url` 和 `headers`；不接受本地的 args/env/cwd。URL 仅接受 http/https，不接受 userinfo 或片段。不会自动跟随 HTTP 重定向。支持静态认证头和环境引用；不提供交互式 OAuth 登录。
+支持 `url`、`headers` 和可选的 `oauth`；不接受本地的 args/env/cwd。URL 仅接受 http/https，不接受 userinfo 或片段。不会自动跟随 HTTP 重定向。
+
+- **免认证或静态认证头**：直接配置 `url`（以及可选 `headers` + `${ENV_VAR}`）。
+- **标准 MCP OAuth 2.1 服务**：只需配置 `url`（默认自动支持 RFC 9728/8414 发现、DCR 动态客户端注册与 PKCE `S256`），无需填写 `oauth` 字段即可通过 `tavi mcp auth login <server>` 完成登录。
+- **高级 OAuth 配置（可选）**：如需接入预注册客户端、指定 scope、固定回调端口或显式禁用 OAuth，可配置 `oauth` 对象（支持 `enabled`、`clientId`、`clientSecret`、`clientIdMetadataDocument`、`scopes`、`callbackPort`，字符串字段支持 `${ENV_VAR}` 展开）。不能同时配置静态 `Authorization` 请求头和启用的 `oauth`。
 
 ### 工具过滤
 
@@ -104,6 +108,9 @@ Windows 支持常见 `.cmd` / `.bat` 启动器，但参数或脚本路径包含�
 | `tavi mcp stop [server]` | 停止当前项目 worker 并取消其在途请求 |
 | `tavi mcp start <server>` | 建立或复用当前配置与 cwd 对应的连接，不调用业务工具 |
 | `tavi mcp restart <server>` | 等待在途请求完成，关闭旧连接并按当前配置建立新连接 |
+| `tavi mcp auth login <server>` | 通过浏览器与本地回环回调完成 HTTP MCP Server 的 OAuth 登录 |
+| `tavi mcp auth status [server]` | 查看已保存的 OAuth 凭据状态（不发起网络连接，不输出明文令牌） |
+| `tavi mcp auth logout [server]` | 清除指定 Server 或全部（`--all`）已保存的 OAuth 凭据 |
 
 全部 MCP 选项在 `tavi mcp` 命令组内使用，不影响 `tavi mvn` 参数透传。
 
@@ -122,6 +129,10 @@ Windows 支持常见 `.cmd` / `.bat` 启动器，但参数或脚本路径包含�
 | `status/stop --all-projects` | 关闭 | 显式扩大到当前 runtime 目录内的所有项目 |
 | `restart --drain-timeout` | `30s` | 等待在途请求完成的最长时间，必须大于 0 |
 | `restart --cancel-active` | 关闭 | 取消在途请求后重建连接 |
+| `auth login --no-browser` | 关闭 | 仅打印授权链接，不自动打开浏览器（适用于 SSH/无头环境） |
+| `auth login --callback-port` | `0` | 本地回环回调端口（`0` 自动选择空闲端口） |
+| `auth login --force` | 关闭 | 忽略已有有效凭据，强制重新授权 |
+| `auth logout --all` | 关闭 | 清除所有已保存的 MCP OAuth 凭据 |
 
 ### 渐进式工具发现
 
@@ -134,6 +145,19 @@ tavi mcp info local search
 ~~~
 
 `--cached` 只读取本地目录，报告目录缺失、过期或不可用的 Server。`--server` 将实时查询限定到指定 Server，两项可组合。实时搜索及列表刷新目录，完整 Schema 由 `info <server> <tool>` 返回。
+
+### OAuth 认证管理
+
+针对需要 MCP OAuth 2.1 认证的远程 HTTP Server，先使用 `tavi mcp auth login <server>` 完成交互式授权：
+
+```bash
+tavi mcp auth login espressif-docs
+tavi mcp auth status
+tavi mcp auth logout espressif-docs
+```
+
+- 凭据按规范化后的服务端 URL 跨项目共享，保存在私有用户状态目录（`XDG_STATE_HOME/tavi/mcp-oauth`，默认 `~/.local/state/tavi/mcp-oauth`，可用 `TAVI_MCP_OAUTH_DIR` 覆盖）。
+- 后续 `info` / `grep` / `request` 及后台 worker 会自动附带令牌并在过期时并发安全地自动刷新；若未登录或令牌失效，命令会立即返回 `AUTH_REQUIRED`（退出码 `3`），不会在后台或 Agent 调用中静默弹出浏览器。
 
 ## 参数、输出与退出码
 

@@ -32,17 +32,21 @@ func RunWorker(reader io.Reader) error {
 	conn, e := Connect(connectionCtx, b.Resolved)
 	done()
 	if e != nil {
+		writeStartupError(b.StartupErrorPath, e)
 		return e
 	}
 	defer conn.Close()
 	listener, e := listenLocal(b.State.Endpoint)
 	if e != nil {
-		return failure("WORKER_LISTEN", "cannot create private IPC endpoint", 3)
+		err := failure("WORKER_LISTEN", "cannot create private IPC endpoint", 3)
+		writeStartupError(b.StartupErrorPath, err)
+		return err
 	}
 	defer listener.Close()
 	defer removeEndpoint(b.State.Endpoint)
 	b.State.LastActivity = time.Now()
 	if e = saveState(b.Runtime, b.State); e != nil {
+		writeStartupError(b.StartupErrorPath, e)
 		return e
 	}
 	defer func() {
@@ -259,3 +263,46 @@ func (r *rawReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 func bytesReader(b []byte) io.Reader { return &rawReader{b} }
+
+func writeStartupError(path string, err error) {
+	if path == "" || err == nil {
+		return
+	}
+	var local *Error
+	if !errors.As(err, &local) {
+		return
+	}
+	data, marshalErr := json.Marshal(local)
+	if marshalErr != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if os.WriteFile(tmp, data, 0600) != nil {
+		return
+	}
+	if os.Rename(tmp, path) != nil {
+		os.Remove(tmp)
+	}
+}
+
+func readStartupError(path string) *Error {
+	if path == "" {
+		return nil
+	}
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() || st.Size() > 65536 {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var local Error
+	if json.Unmarshal(data, &local) != nil || local.Code == "" {
+		return nil
+	}
+	if local.Exit == 0 {
+		local.Exit = 3
+	}
+	return &local
+}
