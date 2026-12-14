@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.3.0](https://github.com/devloom1024/tavi/compare/v0.2.0...v0.3.0) (2026-12-14)
+
+
+### Features
+
+* **mcp:** add OAuth 2.1 support for remote HTTP MCP servers ([d688a50](https://github.com/devloom1024/tavi/commit/d688a504e67f20ef1a9494046a7c893922514b2f))
+* **mcp:** add OAuth 2.1 support for remote HTTP MCP servers ([7c39365](https://github.com/devloom1024/tavi/commit/7c39365ba5eeb08da0a6e012bc8e3ae07f73a870))
+* **ssh:** support nested groups and list group prefix filtering ([27dd991](https://github.com/devloom1024/tavi/commit/27dd991f9b4ff546d0a622438a450f5b72f90bcb))
+* **ssh:** support nested groups and list group prefix filtering ([837dff7](https://github.com/devloom1024/tavi/commit/837dff7cf7a0a3dbe6d59a7fee5a7b4b0551c243))
+
 ## [0.2.0](https://github.com/devloom1024/tavi/compare/v0.1.0...v0.2.0) (2026-12-13)
 
 
