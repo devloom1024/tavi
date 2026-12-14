@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"tavi/cmd"
-	"tavi/internal/javarun"
 	"tavi/internal/logging"
 	"tavi/internal/mcpclient"
 )
@@ -18,13 +17,6 @@ import (
 var version = "dev"
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == javarun.ClasspathWorker {
-		if err := javarun.ExportMavenClasspath(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		return
-	}
 	if len(os.Args) > 1 && os.Args[1] == "__mcp_worker" {
 		started := time.Now()
 		var logger *logging.Logger

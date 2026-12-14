@@ -14,18 +14,15 @@ import (
 )
 
 const (
-	ClasspathWorker = "__java_classpath"
-	classpathDirEnv = "_TAVI_JAVA_CLASSPATH_MODULE"
-	classpathOutEnv = "_TAVI_JAVA_CLASSPATH_OUTPUT"
+	mavenDependencyPluginGoal = "org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath@tavi-runtime-classpath"
+	mavenOutputFilePrefix     = "-Dmdep.outputFile="
+	mavenOutputPlaceholder    = "<classpath file>"
 )
 
-// Ask Maven for the same runtime classpath it would use to launch Java.
-// The worker runs once per reactor module and only the selected module exports.
+// Ask Maven to compile the target module and its reactor dependencies and write
+// the runtime dependency classpath directly to a file inside Maven's JVM.
+// Avoiding a child-process callback prevents Windows command-line overflow.
 func MavenBuildCommand(ctx context.Context, cfg maven.Config, module string) (*exec.Cmd, error) {
-	executable, err := os.Executable()
-	if err != nil {
-		return nil, err
-	}
 	if !filepath.IsLocal(module) {
 		return nil, i18n.Errorf("Maven module must be a path relative to the project root: %q", module)
 	}
@@ -38,56 +35,98 @@ func MavenBuildCommand(ctx context.Context, cfg maven.Config, module string) (*e
 	}
 	return maven.BuildCommandContext(ctx, cfg, []string{
 		"--batch-mode", "--no-transfer-progress", "--projects", selector, "--also-make",
-		"-Dexec.executable=" + executable,
-		"-Dexec.args=" + ClasspathWorker + " %classpath",
-		"-Dexec.classpathScope=runtime",
-		"compile", "org.codehaus.mojo:exec-maven-plugin:3.5.0:exec@tavi-runtime-classpath",
+		"-Dmdep.includeScope=runtime",
+		mavenOutputFilePrefix + mavenOutputPlaceholder,
+		"compile", mavenDependencyPluginGoal,
 	})
 }
 
-func MavenClasspath(command *exec.Cmd, module string, diagnostics io.Writer) (string, error) {
+func MavenClasspath(command *exec.Cmd, module string, diagnostics io.Writer) ([]string, error) {
 	dir, err := os.MkdirTemp("", "tavi-java-classpath-*")
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer os.RemoveAll(dir)
-	output := filepath.Join(dir, "classpath")
-	command.Env = append(command.Environ(),
-		classpathDirEnv+"="+filepath.Join(command.Dir, module),
-		classpathOutEnv+"="+output,
-	)
+
+	moduleDir := filepath.Join(command.Dir, module)
+	meta, err := readMavenModuleMeta(moduleDir)
+	if err != nil {
+		return nil, err
+	}
+	outputArg, outputPath := mavenClasspathOutputPaths(dir, meta)
+	setMavenOutputFileArg(command, outputArg)
+
 	command.Stdout, command.Stderr = diagnostics, diagnostics
 	if err := process.Exec(command); err != nil {
-		return "", err
+		return nil, err
 	}
-	data, err := os.ReadFile(output)
+	data, err := os.ReadFile(outputPath)
 	if err != nil {
-		return "", i18n.Errorf("Maven did not export a runtime classpath for module %q: %w", module, err)
+		return nil, i18n.Errorf("Maven did not export a runtime classpath for module %q: %w", module, err)
 	}
-	if len(data) == 0 {
-		return "", i18n.Errorf("Maven returned an empty runtime classpath for module %q", module)
+	entries := assembleClasspath(meta.OutputDir, string(data), string(os.PathListSeparator))
+	if len(entries) == 0 {
+		return nil, i18n.Errorf("Maven returned an empty runtime classpath for module %q", module)
 	}
-	return string(data), nil
+	return entries, nil
 }
 
-func ExportMavenClasspath(args []string) error {
-	module, output := os.Getenv(classpathDirEnv), os.Getenv(classpathOutEnv)
-	if module == "" || output == "" || len(args) != 1 {
-		return i18n.Errorf("invalid Maven classpath worker invocation")
+func mavenClasspathOutputPaths(dir string, meta mavenModuleMeta) (argPath, readPath string) {
+	if isSafeMavenCoord(meta.GroupID) && isSafeMavenCoord(meta.ArtifactID) {
+		return filepath.Join(dir, "${project.groupId}_${project.artifactId}.cp"),
+			filepath.Join(dir, meta.GroupID+"_"+meta.ArtifactID+".cp")
 	}
-	current, err := os.Stat(".")
-	if err != nil {
-		return err
+	fallback := filepath.Join(dir, "classpath.txt")
+	return fallback, fallback
+}
+
+func isSafeMavenCoord(value string) bool {
+	if value == "" || value == "." || value == ".." {
+		return false
 	}
-	target, err := os.Stat(module)
-	if err != nil {
-		return err
+	for _, r := range value {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '.', r == '_', r == '-':
+		default:
+			return false
+		}
 	}
-	if !os.SameFile(current, target) {
-		return nil
+	return true
+}
+
+func setMavenOutputFileArg(command *exec.Cmd, outputArg string) {
+	replacement := mavenOutputFilePrefix + outputArg
+	for i, arg := range command.Args {
+		if strings.HasPrefix(arg, mavenOutputFilePrefix) {
+			command.Args[i] = replacement
+			return
+		}
 	}
-	if strings.TrimSpace(args[0]) == "" {
-		return i18n.Errorf("Maven returned an empty runtime classpath for module %q", module)
+	command.Args = append(command.Args, replacement)
+}
+
+func assembleClasspath(outputDir, rawDeps, listSeparator string) []string {
+	var entries []string
+	seen := make(map[string]bool)
+	add := func(entry string) {
+		entry = strings.TrimSpace(entry)
+		if entry == "" || seen[entry] {
+			return
+		}
+		seen[entry] = true
+		entries = append(entries, entry)
 	}
-	return os.WriteFile(output, []byte(args[0]), 0600)
+	if outputDir != "" {
+		if info, err := os.Stat(outputDir); err == nil && info.IsDir() {
+			add(outputDir)
+		}
+	}
+	if listSeparator == "" {
+		listSeparator = string(os.PathListSeparator)
+	}
+	for _, entry := range strings.Split(strings.TrimSpace(rawDeps), listSeparator) {
+		add(entry)
+	}
+	return entries
 }

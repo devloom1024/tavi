@@ -11,10 +11,18 @@ import (
 )
 
 type pom struct {
+	GroupID    string `xml:"groupId"`
+	ArtifactID string `xml:"artifactId"`
+	Parent     struct {
+		GroupID      string  `xml:"groupId"`
+		RelativePath *string `xml:"relativePath"`
+	} `xml:"parent"`
 	Packaging string   `xml:"packaging"`
 	Modules   []string `xml:"modules>module"`
 	Build     struct {
+		Directory       string `xml:"directory"`
 		SourceDirectory string `xml:"sourceDirectory"`
+		OutputDirectory string `xml:"outputDirectory"`
 	} `xml:"build"`
 }
 
@@ -124,4 +132,95 @@ func (p Project) sourceRoots() ([]sourceRoot, error) {
 	}
 	err := visit(".")
 	return roots, err
+}
+
+type mavenModuleMeta struct {
+	GroupID    string
+	ArtifactID string
+	OutputDir  string
+}
+
+func readMavenModuleMeta(moduleDir string) (mavenModuleMeta, error) {
+	project, err := readPOM(moduleDir)
+	if err != nil {
+		return mavenModuleMeta{}, err
+	}
+	groupID := strings.TrimSpace(project.GroupID)
+	if groupID == "" {
+		groupID = strings.TrimSpace(project.Parent.GroupID)
+	}
+	artifactID := strings.TrimSpace(project.ArtifactID)
+	buildDir := strings.TrimSpace(project.Build.Directory)
+	outputDir := strings.TrimSpace(project.Build.OutputDirectory)
+
+	// Inherit build directory settings from local parent POMs when not specified on the module.
+	if buildDir == "" || outputDir == "" {
+		currentDir, current := moduleDir, project
+		seen := map[string]bool{filepath.Clean(moduleDir): true}
+		for depth := 0; depth < 8 && (buildDir == "" || outputDir == ""); depth++ {
+			if current.Parent.GroupID == "" && current.Parent.RelativePath == nil {
+				break
+			}
+			rel := filepath.Join("..", "pom.xml")
+			if current.Parent.RelativePath != nil {
+				rel = strings.TrimSpace(*current.Parent.RelativePath)
+				if rel == "" {
+					break
+				}
+			}
+			parentPath := filepath.Join(currentDir, filepath.FromSlash(rel))
+			info, statErr := os.Stat(parentPath)
+			if statErr != nil {
+				break
+			}
+			parentDir := parentPath
+			if !info.IsDir() {
+				parentDir = filepath.Dir(parentPath)
+			}
+			cleanParent := filepath.Clean(parentDir)
+			if seen[cleanParent] {
+				break
+			}
+			seen[cleanParent] = true
+			parentPOM, readErr := readPOM(parentDir)
+			if readErr != nil {
+				break
+			}
+			if buildDir == "" {
+				buildDir = strings.TrimSpace(parentPOM.Build.Directory)
+			}
+			if outputDir == "" {
+				outputDir = strings.TrimSpace(parentPOM.Build.OutputDirectory)
+			}
+			currentDir, current = parentDir, parentPOM
+		}
+	}
+
+	resolvedBuildDir := resolvePOMPath(moduleDir, buildDir, "target", nil)
+	resolvedOutputDir := resolvePOMPath(moduleDir, outputDir, filepath.Join(resolvedBuildDir, "classes"), map[string]string{
+		"${project.build.directory}": resolvedBuildDir,
+	})
+	return mavenModuleMeta{
+		GroupID:    groupID,
+		ArtifactID: artifactID,
+		OutputDir:  resolvedOutputDir,
+	}, nil
+}
+
+func resolvePOMPath(baseDir, raw, fallback string, extra map[string]string) string {
+	value := strings.TrimSpace(raw)
+	if value != "" {
+		pairs := []string{"${project.basedir}", baseDir, "${basedir}", baseDir}
+		for k, v := range extra {
+			pairs = append(pairs, k, v)
+		}
+		value = strings.NewReplacer(pairs...).Replace(value)
+	}
+	if value == "" || strings.Contains(value, "${") {
+		value = fallback
+	}
+	if !filepath.IsAbs(value) {
+		value = filepath.Join(baseDir, filepath.FromSlash(value))
+	}
+	return filepath.Clean(value)
 }
