@@ -15,6 +15,7 @@ import (
 	"tavi/internal/i18n"
 	"tavi/internal/javarun"
 	"tavi/internal/process"
+	"tavi/internal/toolchain"
 	"tavi/internal/tools/maven"
 	"tavi/internal/util"
 )
@@ -276,30 +277,34 @@ func (o *javaRunOptions) launch(cmd *cobra.Command, project javarun.Project, tar
 		return i18n.Errorf("Java working directory does not exist: %q", workDir)
 	}
 
-	var java string
-	javaArgs := append([]string(nil), target.JVMArgs...)
+	spec := javarun.LaunchSpec{
+		WorkDir:     workDir,
+		JVMArgs:     append([]string(nil), target.JVMArgs...),
+		ProgramArgs: args,
+		Shorten:     target.Shorten,
+	}
 	if project.Kind == javarun.Source {
 		path := util.ResolvePath(target.File, project.Root)
 		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() || filepath.Ext(path) != ".java" {
 			return i18n.Errorf("Java source file must be an existing .java file: %q", path)
 		}
-		var err error
-		java, err = resolveJavaAt(project.Root)
+		resolved, err := resolveJavaInfoAt(project.Root)
 		if err != nil {
 			return err
 		}
-		javaArgs = append(javaArgs, path)
+		spec.JavaCmd, spec.JavaHome, spec.JavaVersion = resolved.JavaCmd, resolved.Home, resolved.Version
+		spec.Entry = path
 	} else {
 		cfg, err := javaMavenConfig(projectDir)
 		if err != nil {
 			return err
 		}
-		java = cfg.JavaCmd
+		spec.JavaCmd, spec.JavaHome, spec.JavaVersion = cfg.JavaCmd, cfg.JDKHome, cfg.JavaSelection.Version
 		build, err := javarun.MavenBuildCommand(cmd.Context(), cfg, target.Module)
 		if err != nil {
 			return err
 		}
-		classpath := "<Maven runtime classpath>"
+		spec.Entry = target.Main
 		if o.dryRun {
 			if target.ProjectDir != "" && target.ProjectDir != "." {
 				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s: %s\n", commandTranslator(cmd).Text("Maven working directory"), build.Dir); err != nil {
@@ -309,33 +314,47 @@ func (o *javaRunOptions) launch(cmd *cobra.Command, project javarun.Project, tar
 			if _, err := fmt.Fprintln(cmd.OutOrStdout(), process.Render(build)); err != nil {
 				return err
 			}
+			spec.Classpath = []string{"<Maven runtime classpath>"}
 		} else {
-			classpath, err = javarun.MavenClasspath(build, target.Module, cmd.ErrOrStderr())
+			classpath, err := javarun.MavenClasspath(build, target.Module, cmd.ErrOrStderr())
 			if err != nil {
 				return err
 			}
+			spec.Classpath = classpath
 		}
-		javaArgs = append(javaArgs, "-cp", classpath, target.Main)
 	}
 	if o.dryRun && (workDir != project.Root || (target.ProjectDir != "" && target.ProjectDir != ".")) {
 		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s: %s\n", commandTranslator(cmd).Text("Working directory"), workDir); err != nil {
 			return err
 		}
 	}
-	return runJavaProcess(cmd, java, workDir, append(javaArgs, args...), o.dryRun)
+	return runJavaProcess(cmd, spec, o.dryRun)
 }
 
 func resolveJavaAt(dir string) (string, error) {
+	resolved, err := resolveJavaInfoAt(dir)
+	if err != nil {
+		return "", err
+	}
+	return resolved.JavaCmd, nil
+}
+
+func resolveJavaInfoAt(dir string) (toolchain.Java, error) {
 	env := deps.lookupEnv()
 	shared, err := sharedLoader().Load(dir, deps.userHomeDir(), env)
 	if err != nil {
-		return "", err
+		return toolchain.Java{}, err
 	}
 	java, err := shared.Java(env)
 	if err != nil {
-		return "", err
+		return toolchain.Java{}, err
 	}
-	return locateJava(java.JavaCmd)
+	cmd, err := locateJava(java.JavaCmd)
+	if err != nil {
+		return toolchain.Java{}, err
+	}
+	java.JavaCmd = cmd
+	return java, nil
 }
 
 func locateJava(configured string) (string, error) {
@@ -368,13 +387,26 @@ func javaMavenConfig(dir string) (maven.Config, error) {
 	return cfg, maven.Validate(cfg)
 }
 
-func runJavaProcess(cmd *cobra.Command, java, dir string, args []string, dryRun bool) error {
-	command := exec.CommandContext(cmd.Context(), java, args...)
-	command.Dir = dir
+func runJavaProcess(cmd *cobra.Command, spec javarun.LaunchSpec, dryRun bool) error {
 	if dryRun {
-		_, err := fmt.Fprintln(cmd.OutOrStdout(), process.Render(command))
+		drySpec := spec
+		drySpec.Shorten = javarun.ShortenNone
+		prepared, err := javarun.PrepareLaunch(cmd.Context(), drySpec)
+		if err != nil {
+			return err
+		}
+		command := exec.CommandContext(cmd.Context(), spec.JavaCmd, prepared.Args...)
+		command.Dir = spec.WorkDir
+		_, err = fmt.Fprintln(cmd.OutOrStdout(), process.Render(command))
 		return err
 	}
+	prepared, err := javarun.PrepareLaunch(cmd.Context(), spec)
+	if err != nil {
+		return err
+	}
+	defer prepared.Cleanup()
+	command := exec.CommandContext(cmd.Context(), spec.JavaCmd, prepared.Args...)
+	command.Dir = spec.WorkDir
 	command.Stdin, command.Stdout, command.Stderr = cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()
 	return process.Exec(command)
 }

@@ -50,6 +50,7 @@ workdir = "frontend"
 | `args` | 默认程序参数。命令行的 `--` 及其后参数替换该列表。 |
 | `jvm_args` | 启动 JVM 时传入的选项。 |
 | `workdir` | Java 进程的工作目录，相对路径以运行配置根目录为基准。Maven 目标默认使用 `project_dir`，已配置的源码目标默认使用运行配置根目录。直接传入和自动发现的源码文件使用文件所在目录。 |
+| `shorten` | 可选的命令行缩短策略：`auto`（默认）、`none`、`argfile` 或 `manifest`（仅 Maven 目标）。默认超长时自动启用：JDK 9+ 且路径为纯 ASCII 时优先 `@argfile`，JDK 8 或 Windows 含非 ASCII 路径时回退为 `JAR manifest`。 |
 
 同一个 Maven 模块可以配置多个启动目标。`--module` 接受相对于运行配置根目录的模块路径，例如 `--module backend`。现有的顶层 `type`、`default` 和 `[targets.*]` Java 配置可继续使用，也可与 `[cmd.targets.*]` 共存。
 
@@ -78,5 +79,5 @@ tavi run cmd -- pnpm --version
 
 - 源码目录递归查找可直接启动的 Java 文件，跳过隐藏目录和常见构建输出目录。每个文件按 JDK 源码启动规则检查第一个类。
 - Maven 项目沿 POM 中声明的模块扫描生产源码，默认读取 `src/main/java`，也识别模块 POM 中直接声明的源码目录。由构建插件添加的源码目录或在 profile 中声明的入口可以配置为显式启动目标。
-- Maven 构建目标模块和它依赖的 reactor 模块，并计算运行时 classpath。Tavi 另行启动 Java 进程，保留程序的输入、输出和退出码。Maven 构建日志写到标准错误流。
+- Maven 构建目标模块和它依赖的 reactor 模块，并将运行时依赖 classpath 直接写入临时文件。Tavi 另行启动 Java 进程，在命令行超长时按 JDK 版本与路径编码自动缩短参数（`@argfile` 或 `JAR manifest`），保留程序的输入、输出和退出码。Maven 构建日志写到标准错误流。
 - `--dry-run` 打印计划使用的命令。Maven 运行时 classpath 在实际构建时解析。

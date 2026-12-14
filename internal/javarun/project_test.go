@@ -50,3 +50,21 @@ workdir = "."
 		t.Fatalf("expected missing POM error, got %v", err)
 	}
 }
+
+func TestTargetShortenValidation(t *testing.T) {
+	for _, mode := range []ShortenMode{"", ShortenAuto, ShortenNone, ShortenArgfile, ShortenManifest} {
+		target := Target{Name: "api", Module: ".", Main: "example.Main", Shorten: mode}
+		if err := target.validate(Maven); err != nil {
+			t.Fatalf("Maven target should accept shorten=%q: %v", mode, err)
+		}
+	}
+	if err := (Target{Name: "api", Module: ".", Main: "example.Main", Shorten: "unknown"}).validate(Maven); err == nil {
+		t.Fatal("expected error for unknown shorten mode")
+	}
+	if err := (Target{Name: "hello", File: "Hello.java", Shorten: ShortenManifest}).validate(Source); err == nil {
+		t.Fatal("expected error for manifest shorten mode on source target")
+	}
+	if err := (Target{Name: "hello", File: "Hello.java", Shorten: ShortenArgfile}).validate(Source); err != nil {
+		t.Fatalf("Source target should accept argfile: %v", err)
+	}
+}

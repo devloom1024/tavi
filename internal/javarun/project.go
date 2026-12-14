@@ -20,14 +20,15 @@ const (
 )
 
 type Target struct {
-	Name       string   `toml:"-"`
-	File       string   `toml:"file"`
-	ProjectDir string   `toml:"project_dir"`
-	Module     string   `toml:"module"`
-	Main       string   `toml:"main"`
-	Args       []string `toml:"args"`
-	JVMArgs    []string `toml:"jvm_args"`
-	WorkDir    string   `toml:"workdir"`
+	Name       string      `toml:"-"`
+	File       string      `toml:"file"`
+	ProjectDir string      `toml:"project_dir"`
+	Module     string      `toml:"module"`
+	Main       string      `toml:"main"`
+	Args       []string    `toml:"args"`
+	JVMArgs    []string    `toml:"jvm_args"`
+	WorkDir    string      `toml:"workdir"`
+	Shorten    ShortenMode `toml:"shorten"`
 }
 
 type Project struct {
@@ -148,6 +149,9 @@ func (p Project) ConfiguredTargets() []Target {
 func (t Target) validate(kind Kind) error {
 	if strings.TrimSpace(t.Name) == "" {
 		return i18n.Errorf("Java target name is empty")
+	}
+	if !ValidShortenMode(t.Shorten, kind) {
+		return i18n.Errorf("unsupported Java command-line shorten mode %q", t.Shorten)
 	}
 	if kind == Source {
 		if filepath.Ext(t.File) != ".java" || t.ProjectDir != "" || t.Module != "" || t.Main != "" {

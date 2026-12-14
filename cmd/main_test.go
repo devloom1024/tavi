@@ -15,7 +15,7 @@ func TestMain(m *testing.M) {
 	// A production subprocess invocation must never restart the test suite.
 	for _, arg := range os.Args[1:] {
 		switch arg {
-		case "__ssh_broker", "__ssh_worker", "__mcp_worker", "__java_classpath":
+		case "__ssh_broker", "__ssh_worker", "__mcp_worker":
 			fmt.Fprintln(os.Stderr, "use a dedicated subprocess fixture for", arg)
 			os.Exit(2)
 		}
