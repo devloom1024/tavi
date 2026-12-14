@@ -33,6 +33,9 @@ func MavenBuildCommand(ctx context.Context, cfg maven.Config, module string) (*e
 	if _, err := os.Stat(filepath.Join(cfg.ProjectDir, module, "pom.xml")); err != nil {
 		return nil, i18n.Errorf("Maven module %q requires pom.xml: %w", module, err)
 	}
+	if resolved, err := filepath.EvalSymlinks(cfg.ProjectDir); err == nil {
+		cfg.ProjectDir = resolved
+	}
 	return maven.BuildCommandContext(ctx, cfg, []string{
 		"--batch-mode", "--no-transfer-progress", "--projects", selector, "--also-make",
 		"-Dmdep.includeScope=runtime",

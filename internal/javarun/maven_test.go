@@ -53,7 +53,10 @@ func TestMavenBuildCommandUsesDependencyPluginFileOutput(t *testing.T) {
 }
 
 func TestReadMavenModuleMetaAndOutputDir(t *testing.T) {
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	child := filepath.Join(root, "apps", "api")
 	custom := filepath.Join(root, "custom")
 	standalone := filepath.Join(root, "standalone")
@@ -146,20 +149,22 @@ func TestAssembleClasspath(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := assembleClasspath(classesDir, " /a/one.jar : /b/two.jar : /a/one.jar : "+classesDir+"\n", ":")
+	sep := string(os.PathListSeparator)
+	raw := strings.Join([]string{" /a/one.jar ", " /b/two.jar ", " /a/one.jar ", " " + classesDir + "\n"}, sep)
+	got := assembleClasspath(classesDir, raw, sep)
 	want := []string{classesDir, "/a/one.jar", "/b/two.jar"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
 
 	// Zero external dependencies still keeps existing module outputDir.
-	gotOnlyModule := assembleClasspath(classesDir, "   \n", ":")
+	gotOnlyModule := assembleClasspath(classesDir, "   \n", sep)
 	if !reflect.DeepEqual(gotOnlyModule, []string{classesDir}) {
 		t.Fatalf("got %v, want [%s]", gotOnlyModule, classesDir)
 	}
 
 	// Missing outputDir with empty deps produces empty slice.
-	gotEmpty := assembleClasspath(filepath.Join(dir, "missing"), "", ":")
+	gotEmpty := assembleClasspath(filepath.Join(dir, "missing"), "", sep)
 	if len(gotEmpty) != 0 {
 		t.Fatalf("expected empty classpath, got %v", gotEmpty)
 	}
@@ -183,7 +188,10 @@ func TestMavenClasspathIntegrationWithMultiModuleReactor(t *testing.T) {
 		t.Skip("cannot infer MAVEN_HOME from mvn binary")
 	}
 
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	files := map[string]string{
 		"pom.xml": `<project xmlns="http://maven.apache.org/POM/4.0.0">
   <modelVersion>4.0.0</modelVersion>

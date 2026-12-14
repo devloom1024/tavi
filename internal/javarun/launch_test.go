@@ -349,6 +349,8 @@ func TestPrepareLaunchRealJVMExecution(t *testing.T) {
 	createJarFromDir(t, libJar, jarClasses)
 
 	// Class 2 (Main) lives in a classes directory with spaces, brackets, and unicode.
+	// Compile into an ASCII staging dir first because Windows javac.exe uses the active ANSI
+	// code page for its own CLI arguments, then move the compiled classes into the unicode dir.
 	mainJava := filepath.Join(mainSrcDir, "Main.java")
 	mainSrc := `package demo;
 public class Main {
@@ -359,9 +361,16 @@ public class Main {
 	if err := os.WriteFile(mainJava, []byte(mainSrc), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.CommandContext(t.Context(), javacBin, "-cp", libJar, "-d", dirClasses, mainJava).CombinedOutput(); err != nil {
+	asciiClasses := filepath.Join(root, "dir with space [v1]", "classes")
+	asciiJar := filepath.Join(root, "lib #1.jar")
+	if err := os.MkdirAll(asciiClasses, 0755); err != nil {
+		t.Fatal(err)
+	}
+	createJarFromDir(t, asciiJar, jarClasses)
+	if out, err := exec.CommandContext(t.Context(), javacBin, "-cp", asciiJar, "-d", asciiClasses, mainJava).CombinedOutput(); err != nil {
 		t.Fatalf("javac Main failed: %v\n%s", err, string(out))
 	}
+	copyDirContents(t, asciiClasses, dirClasses)
 
 	progArgs := []string{`C:\Users\new\test`, `hello "world"`}
 	wantLine := `from-jar|C:\Users\new\test,hello "world"`
@@ -391,15 +400,6 @@ public class Main {
 	})
 
 	// @argfile with ASCII paths containing spaces/brackets works across all platforms (including Windows ANSI code pages).
-	asciiClasses := filepath.Join(root, "dir with space [v1]", "classes")
-	asciiJar := filepath.Join(root, "lib #1.jar")
-	if err := os.MkdirAll(asciiClasses, 0755); err != nil {
-		t.Fatal(err)
-	}
-	createJarFromDir(t, asciiJar, jarClasses)
-	if out, err := exec.CommandContext(t.Context(), javacBin, "-cp", asciiJar, "-d", asciiClasses, mainJava).CombinedOutput(); err != nil {
-		t.Fatalf("javac ascii Main failed: %v\n%s", err, string(out))
-	}
 	t.Run("argfile_ascii_special_chars", func(t *testing.T) {
 		prepared, err := PrepareLaunch(t.Context(), LaunchSpec{
 			JavaCmd:     javaBin,
@@ -505,6 +505,34 @@ func createJarFromDir(t *testing.T, jarPath, rootDir string) {
 		t.Fatal(err)
 	}
 	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func copyDirContents(t *testing.T, srcDir, dstDir string) {
+	t.Helper()
+	err := filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dstDir, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, 0755)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+			return err
+		}
+		return os.WriteFile(target, data, 0600)
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 }
