@@ -190,6 +190,10 @@ func requestError(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return ContextError(ctx, false)
 	}
+	var local *Error
+	if errors.As(err, &local) {
+		return local
+	}
 	var rpc *jsonrpc.Error
 	if errors.As(err, &rpc) {
 		return failure("REQUEST_FAILED", fmt.Sprintf("MCP error %d: %s", rpc.Code, rpc.Message), 3)

@@ -41,6 +41,11 @@ func CachedTools(r Resolved, binary string) (ToolList, string) {
 	return readToolCatalog(catalogPath(r, binary))
 }
 
+// InvalidateToolCatalog clears the cached tool catalog for one resolved server.
+func InvalidateToolCatalog(ctx context.Context, r Resolved, binary string) {
+	invalidateToolCatalog(ctx, catalogPath(r, binary))
+}
+
 func readToolCatalog(path string) (ToolList, string) {
 	catalog, status := readCatalogState(path)
 	if status != "ready" {

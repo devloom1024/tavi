@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"tavi/internal/logging"
 )
@@ -100,8 +101,36 @@ func Connect(ctx context.Context, r Resolved) (Connection, error) {
 		if deadline, ok := ctx.Deadline(); ok {
 			stream.ResponseHeaderTimeout = max(time.Millisecond, time.Until(deadline))
 		}
-		cleanup = func() { base.CloseIdleConnections(); stream.CloseIdleConnections() }
-		transport = &mcp.StreamableClientTransport{Endpoint: r.Server.URL, HTTPClient: &http.Client{Transport: headerTransport{base: base, stream: stream, headers: r.Server.Headers}, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirects are not followed") }}, MaxRetries: -1, MaxEventSize: maxSkillTransportMessage}
+		var oauthHandler auth.OAuthHandler
+		var oauthClient *http.Client
+		if r.OAuthEnabled() {
+			oauthClient = newOAuthHTTPClient()
+			h, err := newStoredOAuthHandler(r, oauthClient)
+			if err != nil {
+				base.CloseIdleConnections()
+				stream.CloseIdleConnections()
+				oauthClient.CloseIdleConnections()
+				return nil, err
+			}
+			oauthHandler = h
+		}
+		cleanup = func() {
+			base.CloseIdleConnections()
+			stream.CloseIdleConnections()
+			if oauthClient != nil {
+				oauthClient.CloseIdleConnections()
+			}
+		}
+		transport = &mcp.StreamableClientTransport{
+			Endpoint: r.Server.URL,
+			HTTPClient: &http.Client{
+				Transport:     headerTransport{base: base, stream: stream, headers: r.Server.Headers},
+				CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirects are not followed") },
+			},
+			OAuthHandler: oauthHandler,
+			MaxRetries:   -1,
+			MaxEventSize: maxSkillTransportMessage,
+		}
 	} else {
 		command, err := commandFor(r)
 		if err != nil {
@@ -156,6 +185,10 @@ func Connect(ctx context.Context, r Resolved) (Connection, error) {
 		if ctx.Err() != nil {
 			return nil, ContextError(ctx, false)
 		}
+		var local *Error
+		if errors.As(err, &local) {
+			return nil, local
+		}
 		return nil, failure("CONNECT_FAILED", "cannot establish MCP connection (check endpoint, credentials and server executable)", 3)
 	}
 	if logger != nil {
@@ -177,6 +210,10 @@ func (d *direct) List(ctx context.Context) (ToolList, error) {
 		if err != nil {
 			if ctx.Err() != nil {
 				return out, ContextError(ctx, false)
+			}
+			var local *Error
+			if errors.As(err, &local) {
+				return out, local
 			}
 			return out, failure("LIST_FAILED", "MCP tools/list failed", 3)
 		}
@@ -233,6 +270,10 @@ func (d *direct) callTool(ctx context.Context, params *mcp.CallToolParams) (json
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ContextError(ctx, true)
+		}
+		var local *Error
+		if errors.As(err, &local) {
+			return nil, local
 		}
 		return nil, failure("CALL_OUTCOME_UNKNOWN", "MCP call failed; outcome may be unknown; do not retry automatically", 3)
 	}

@@ -2,7 +2,7 @@
 
 ## 1. 范围与架构
 
-工具目录缓存、渐进式加载和技能发布的增量设计见 [MCP 服务、渐进式工具发现与 Skills over MCP](mcp-progressive-loading-and-skills.md)。
+工具目录缓存、渐进式加载和技能发布的增量设计见 [MCP 服务、渐进式工具发现与 Skills over MCP](mcp-progressive-loading-and-skills.md)；远程 HTTP Server 的 OAuth 2.1 认证设计见 [MCP OAuth 2.1 技术设计](mcp-oauth-design.md)。
 
 tavi 通过 `cmd/mcp.NewCommand` 提供发现、详情、搜索、工具调用和 worker 状态管理，命令组挂载到统一的 tavi 命令树，继承上下文与标准流；CLI 边界统一保留 MCP 的 JSON 诊断和退出码。该命令组不加载 Java 工具链。`internal/mcpclient` 使用官方 Go MCP SDK v1.8.0，最低 Go 版本为 1.25。
 

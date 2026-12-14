@@ -161,6 +161,7 @@ func NewCommand() *cobra.Command {
 	request.Flags().StringVar(&argsFile, "args-file", "", "Read JSON arguments from a file")
 	root.AddCommand(info, grep, request)
 	addManagement(root, &o)
+	addAuth(root, &o)
 	root.CompletionOptions.DisableDefaultCmd = true
 	return root
 }

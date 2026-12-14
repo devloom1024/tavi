@@ -22,11 +22,12 @@ type Provider struct {
 	Direct         bool
 }
 type bootstrap struct {
-	Resolved       Resolved      `json:"resolved"`
-	State          State         `json:"state"`
-	Secret         string        `json:"secret"`
-	Runtime        string        `json:"runtime"`
-	ConnectTimeout time.Duration `json:"connectTimeout"`
+	Resolved         Resolved      `json:"resolved"`
+	State            State         `json:"state"`
+	Secret           string        `json:"secret"`
+	Runtime          string        `json:"runtime"`
+	ConnectTimeout   time.Duration `json:"connectTimeout"`
+	StartupErrorPath string        `json:"startupErrorPath,omitempty"`
 }
 
 func NewProvider() (Provider, error) {
@@ -117,6 +118,8 @@ func (p Provider) acquireLocked(startCtx context.Context, r Resolved) (Connectio
 		transport = "streamable-http"
 	}
 	state := State{ID: randomID(), Key: key, Slot: r.Slot(), Name: r.Name, Project: r.Project, ConfigPath: r.ConfigPath, Cwd: r.Server.Cwd, Transport: transport, IdleTimeout: r.Idle, Endpoint: endpoint(p.Runtime, key), Token: randomID(), Started: time.Now()}
+	startupErrPath := filepath.Join(p.Runtime, "startup-"+state.Token+".err")
+	defer os.Remove(startupErrPath)
 	command := exec.Command(p.Binary, "__mcp_worker")
 	if len(r.Environment) > 0 {
 		command.Env = append([]string(nil), r.Environment...)
@@ -144,7 +147,14 @@ func (p Provider) acquireLocked(startCtx context.Context, r Resolved) (Connectio
 	// Only the inherited private pipe carries expanded credentials.
 	writeDone := make(chan error, 1)
 	go func() {
-		writeDone <- json.NewEncoder(stdin).Encode(bootstrap{r, state, state.Token, p.Runtime, p.ConnectTimeout})
+		writeDone <- json.NewEncoder(stdin).Encode(bootstrap{
+			Resolved:         r,
+			State:            state,
+			Secret:           state.Token,
+			Runtime:          p.Runtime,
+			ConnectTimeout:   p.ConnectTimeout,
+			StartupErrorPath: startupErrPath,
+		})
 		stdin.Close()
 	}()
 	select {
@@ -171,6 +181,9 @@ func (p Provider) acquireLocked(startCtx context.Context, r Resolved) (Connectio
 		}
 		select {
 		case <-exited:
+			if err := readStartupError(startupErrPath); err != nil {
+				return nil, err
+			}
 			return nil, failure("WORKER_START_FAILED", "MCP worker could not connect (check server configuration and credentials)", 3)
 		case <-startCtx.Done():
 			abortStartup(command, exited)
