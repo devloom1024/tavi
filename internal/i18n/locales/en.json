@@ -171,6 +171,7 @@
   "group name": "group name",
   "profile to unlock": "profile to unlock",
   "profile to unlock (deprecated; pass PROFILE as positional argument)": "profile to unlock (deprecated; pass PROFILE as positional argument)",
+  "filter profiles by group prefix": "filter profiles by group prefix",
   "filter sessions by profile ID or group/name": "filter sessions by profile ID or group/name",
   "optional alias for the new session": "optional alias for the new session",
   "reuse an existing active session for the profile if available": "reuse an existing active session for the profile if available",
