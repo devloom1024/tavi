@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.0](https://github.com/devloom1024/tavi/compare/v0.3.0...v0.4.0) (2026-12-14)
+
+
+### Features
+
+* **java:** shorten long Java command lines and export Maven classpath to file ([828cef8](https://github.com/devloom1024/tavi/commit/828cef88f197822e6226e7217c3be5e82fae791c))
+* **java:** shorten long Java command lines and export Maven classpath to file ([7915527](https://github.com/devloom1024/tavi/commit/7915527dbea4323e5c5f34d40c9cc667b824d4e0))
+
+
+### Bug Fixes
+
+* **java:** resolve canonical project paths and Windows CI test issues ([b5b479b](https://github.com/devloom1024/tavi/commit/b5b479b3bf97b87b38cbc3c0133635c06590d1ee))
+
 ## [0.3.0](https://github.com/devloom1024/tavi/compare/v0.2.0...v0.3.0) (2026-12-14)
 
 
