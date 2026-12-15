@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.5.0](https://github.com/devloom1024/tavi/compare/v0.4.0...v0.5.0) (2026-12-15)
+
+
+### Features
+
+* add managed run processes, Java classpath shortening, SSH nested groups, and MCP OAuth 2.1 ([77dc063](https://github.com/devloom1024/tavi/commit/77dc06305aa989c272279689ce5c2ed1052c8d75))
+* **run:** add managed background process lifecycle and foreground process-tree cleanup ([c30ab3b](https://github.com/devloom1024/tavi/commit/c30ab3b4a9867a5e5224b1ff7a77382daf4d03f2))
+
+
+### Bug Fixes
+
+* **run:** close log writer before terminal state notification for Windows prune ([cc87204](https://github.com/devloom1024/tavi/commit/cc87204d22aa9498630d40b51dacc1bfe577bee5))
+
 ## [0.4.0](https://github.com/devloom1024/tavi/compare/v0.3.0...v0.4.0) (2026-12-14)
 
 
