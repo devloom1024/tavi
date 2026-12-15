@@ -45,6 +45,10 @@ func MavenBuildCommand(ctx context.Context, cfg maven.Config, module string) (*e
 }
 
 func MavenClasspath(command *exec.Cmd, module string, diagnostics io.Writer) ([]string, error) {
+	return MavenClasspathContext(context.Background(), command, module, diagnostics)
+}
+
+func MavenClasspathContext(ctx context.Context, command *exec.Cmd, module string, diagnostics io.Writer) ([]string, error) {
 	dir, err := os.MkdirTemp("", "tavi-java-classpath-*")
 	if err != nil {
 		return nil, err
@@ -60,7 +64,7 @@ func MavenClasspath(command *exec.Cmd, module string, diagnostics io.Writer) ([]
 	setMavenOutputFileArg(command, outputArg)
 
 	command.Stdout, command.Stderr = diagnostics, diagnostics
-	if err := process.Exec(command); err != nil {
+	if err := process.ExecManaged(ctx, command, process.ExecOptions{}); err != nil {
 		return nil, err
 	}
 	data, err := os.ReadFile(outputPath)

@@ -13,11 +13,13 @@ import (
 	"tavi/internal/i18n"
 	"tavi/internal/javarun"
 	"tavi/internal/process"
+	"tavi/internal/runproc"
 )
 
 func newCommandRun() *cobra.Command {
 	var name string
 	var list, dryRun bool
+	var detach detachOptions
 	command := &cobra.Command{
 		Use:   "cmd [-- executable or additional arguments...]",
 		Short: "Run configured targets and standalone commands",
@@ -29,6 +31,10 @@ func newCommandRun() *cobra.Command {
 			if list && (name != "" || dryRun || dash >= 0) {
 				return i18n.Errorf("--list cannot be combined with target selection, preview or command arguments")
 			}
+			startOpts, err := detach.validate(c, list, dryRun)
+			if err != nil {
+				return err
+			}
 			dir, err := deps.getwd()
 			if err != nil {
 				return err
@@ -37,7 +43,11 @@ func newCommandRun() *cobra.Command {
 				if len(args) == 0 {
 					return i18n.Errorf("provide an executable after --")
 				}
-				return launchCommandTarget(c, dir, javarun.CommandTarget{Command: args[0], Args: args[1:]}, dryRun)
+				target := javarun.CommandTarget{Command: args[0], Args: args[1:]}
+				if detach.detach {
+					return launchDetachedCommandTarget(c, dir, "", target, detach, startOpts)
+				}
+				return launchCommandTarget(c, dir, target, dryRun)
 			}
 			cfg, err := javarun.LoadCommands(dir, deps.userHomeDir())
 			if err != nil {
@@ -62,12 +72,16 @@ func newCommandRun() *cobra.Command {
 				return i18n.Errorf("unknown command target %q. Use --list to see available targets", name)
 			}
 			target.Args = append(slices.Clone(target.Args), args...)
+			if detach.detach {
+				return launchDetachedCommandTarget(c, cfg.Root, name, target, detach, startOpts)
+			}
 			return launchCommandTarget(c, cfg.Root, target, dryRun)
 		},
 	}
 	command.Flags().StringVar(&name, "target", "", "Select a configured command target")
 	command.Flags().BoolVar(&list, "list", false, "List configured command targets")
 	command.Flags().BoolVar(&dryRun, "dry-run", false, "Preview the command launch")
+	detach.bindFlags(command)
 	return command
 }
 
@@ -119,5 +133,42 @@ func launchCommandTarget(c *cobra.Command, root string, target javarun.CommandTa
 			command.Env = append(command.Env, key+"="+target.Env[key])
 		}
 	}
-	return process.Exec(command)
+	return process.ExecManaged(c.Context(), command, process.ExecOptions{})
+}
+
+func launchDetachedCommandTarget(c *cobra.Command, root, targetName string, target javarun.CommandTarget, detach detachOptions, startOpts runproc.StartOptions) error {
+	if err := target.Validate(); err != nil {
+		return err
+	}
+	dir := filepath.Join(root, target.WorkDir)
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		return i18n.Errorf("command working directory does not exist: %q", dir)
+	}
+	command, executable, err := process.ForegroundCommand(c.Context(), dir, target.Command, target.Args)
+	if err != nil {
+		return err
+	}
+	instanceName := detach.name
+	if instanceName == "" {
+		instanceName = runproc.DeriveName(targetName, target.Command)
+	}
+	spec := runproc.LaunchSpec{
+		Kind:        runproc.KindCmd,
+		Name:        instanceName,
+		Target:      targetName,
+		ProjectRoot: runproc.ResolveProjectRoot(root, deps.userHomeDir()),
+		CommandLine: process.Render(command),
+		Cmd: &runproc.CmdLaunchSpec{
+			Executable: executable,
+			Args:       append([]string(nil), target.Args...),
+			WorkDir:    dir,
+			Env:        maps.Clone(target.Env),
+		},
+	}
+	mgr := newRunManager(deps.userHomeDir())
+	inst, err := mgr.Start(c.Context(), spec, startOpts)
+	if err != nil {
+		return err
+	}
+	return writeStartedInstance(c, inst, detach.jsonOut)
 }

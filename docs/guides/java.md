@@ -81,3 +81,25 @@ tavi run cmd -- pnpm --version
 - Maven 项目沿 POM 中声明的模块扫描生产源码，默认读取 `src/main/java`，也识别模块 POM 中直接声明的源码目录。由构建插件添加的源码目录或在 profile 中声明的入口可以配置为显式启动目标。
 - Maven 构建目标模块和它依赖的 reactor 模块，并将运行时依赖 classpath 直接写入临时文件。Tavi 另行启动 Java 进程，在命令行超长时按 JDK 版本与路径编码自动缩短参数（`@argfile` 或 `JAR manifest`），保留程序的输入、输出和退出码。Maven 构建日志写到标准错误流。
 - `--dry-run` 打印计划使用的命令。Maven 运行时 classpath 在实际构建时解析。
+
+## 后台受管进程
+
+对开发服务器和后端服务，可以在 `tavi run java` 或 `tavi run cmd` 后加上 `-d`（`--detach`）以后台受管模式启动，并使用统一子命令查看状态、日志与启停：
+
+```text
+tavi run java --target api -d
+tavi run java --target api -d --wait
+tavi run cmd --target frontend-dev -d --replace
+tavi run ps
+tavi run logs api -f
+tavi run restart api --wait
+tavi run stop api
+tavi run stop --all
+tavi run prune
+```
+
+- **同项目同名互斥**：同一项目下默认不允许重复启动同名活跃实例，需显式使用 `--replace` 或 `tavi run restart`。
+- **Maven 目标异步构建**：`tavi run java -d` 校验配置后立即返回（状态为 `building`），由后台 Supervisor 执行 Maven 编译与运行；需要等待构建完成并进入 `running` 时可加 `--wait`（默认 30s，支持如 `--wait=60s`）。
+- **合并日志与滚动**：后台实例的 `stdout` 和 `stderr` 合并写入受管日志文件，单文件达到 10MB 自动滚动保留 1 份备份；`tavi run logs <instance> -f` 在进程退出后会自动结束。
+- **结构化输出**：后台启动与 `ps`、`logs`、`stop`、`kill`、`restart`、`prune` 均支持 `--json`，便于 Agent 与脚本调用。
+- **项目作用域**：`ps`、`logs`、`stop`、`kill`、`restart`、`prune` 默认只操作当前项目内的实例；跨项目操作可分别使用 `--all`（`stop`/`kill` 使用 `--global`）。

@@ -15,6 +15,7 @@ import (
 	"tavi/internal/i18n"
 	"tavi/internal/javarun"
 	"tavi/internal/process"
+	"tavi/internal/runproc"
 	"tavi/internal/toolchain"
 	"tavi/internal/tools/maven"
 	"tavi/internal/util"
@@ -23,19 +24,16 @@ import (
 type javaRunOptions struct {
 	target, module, main string
 	list, dryRun         bool
+	detach               detachOptions
 }
 
-func newRunCommand() *cobra.Command {
-	group := &cobra.Command{
-		Use: "run", Short: "Run application entry points", Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
-	}
+func newJavaRunCommand() *cobra.Command {
 	var options javaRunOptions
 	java := &cobra.Command{
 		Use:   "java [file or directory] [-- program arguments...]",
 		Short: "Run Java source files and Maven application classes",
 		Example: "  tavi run java Hello.java -- --name Alice\n  tavi run java ./project --list\n" +
-			"  tavi run java --target api\n  tavi run java --module apps/api --class com.example.Main",
+			"  tavi run java --target api\n  tavi run java --target api -d --wait\n  tavi run java --module apps/api --class com.example.Main",
 		RunE: options.run,
 	}
 	java.Flags().StringVar(&options.target, "target", "", "Select a configured Java target")
@@ -43,8 +41,8 @@ func newRunCommand() *cobra.Command {
 	java.Flags().StringVar(&options.main, "class", "", "Select a Java main class")
 	java.Flags().BoolVar(&options.list, "list", false, "List configured and discovered Java targets")
 	java.Flags().BoolVar(&options.dryRun, "dry-run", false, "Preview the build and Java launch")
-	group.AddCommand(java, newCommandRun())
-	return group
+	options.detach.bindFlags(java)
+	return java
 }
 
 func (o *javaRunOptions) run(cmd *cobra.Command, args []string) error {
@@ -60,6 +58,10 @@ func (o *javaRunOptions) run(cmd *cobra.Command, args []string) error {
 	}
 	if o.list && (o.target != "" || o.module != "" || o.main != "" || o.dryRun || programArgs != nil) {
 		return i18n.Errorf("--list accepts only a directory")
+	}
+	startOpts, err := o.detach.validate(cmd, o.list, o.dryRun)
+	if err != nil {
+		return err
 	}
 
 	dir, err := deps.getwd()
@@ -80,7 +82,7 @@ func (o *javaRunOptions) run(cmd *cobra.Command, args []string) error {
 			}
 			dir = filepath.Dir(path)
 			project := javarun.Project{Root: dir, Kind: javarun.Source}
-			return o.launch(cmd, project, javarun.Target{File: path}, programArgs)
+			return o.launch(cmd, project, javarun.Target{File: path}, programArgs, startOpts)
 		}
 	}
 	// On Windows and macOS the same project can be reached through different link paths.
@@ -96,7 +98,7 @@ func (o *javaRunOptions) run(cmd *cobra.Command, args []string) error {
 	if err != nil || o.list {
 		return err
 	}
-	return o.launch(cmd, project, target, programArgs)
+	return o.launch(cmd, project, target, programArgs, startOpts)
 }
 
 func (o javaRunOptions) selectTarget(cmd *cobra.Command, project javarun.Project) (javarun.Target, error) {
@@ -261,7 +263,7 @@ func quoteJavaSelection(value string) string {
 	return value
 }
 
-func (o *javaRunOptions) launch(cmd *cobra.Command, project javarun.Project, target javarun.Target, args []string) error {
+func (o *javaRunOptions) launch(cmd *cobra.Command, project javarun.Project, target javarun.Target, args []string, startOpts runproc.StartOptions) error {
 	if args == nil {
 		args = target.Args
 	}
@@ -275,6 +277,10 @@ func (o *javaRunOptions) launch(cmd *cobra.Command, project javarun.Project, tar
 	}
 	if info, err := os.Stat(workDir); err != nil || !info.IsDir() {
 		return i18n.Errorf("Java working directory does not exist: %q", workDir)
+	}
+
+	if o.detach.detach {
+		return o.launchDetached(cmd, project, target, projectDir, workDir, args, startOpts)
 	}
 
 	spec := javarun.LaunchSpec{
@@ -316,7 +322,7 @@ func (o *javaRunOptions) launch(cmd *cobra.Command, project javarun.Project, tar
 			}
 			spec.Classpath = []string{"<Maven runtime classpath>"}
 		} else {
-			classpath, err := javarun.MavenClasspath(build, target.Module, cmd.ErrOrStderr())
+			classpath, err := javarun.MavenClasspathContext(cmd.Context(), build, target.Module, cmd.ErrOrStderr())
 			if err != nil {
 				return err
 			}
@@ -408,5 +414,79 @@ func runJavaProcess(cmd *cobra.Command, spec javarun.LaunchSpec, dryRun bool) er
 	command := exec.CommandContext(cmd.Context(), spec.JavaCmd, prepared.Args...)
 	command.Dir = spec.WorkDir
 	command.Stdin, command.Stdout, command.Stderr = cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()
-	return process.Exec(command)
+	return process.ExecManaged(cmd.Context(), command, process.ExecOptions{})
+}
+
+func (o *javaRunOptions) launchDetached(
+	cmd *cobra.Command,
+	project javarun.Project,
+	target javarun.Target,
+	projectDir, workDir string,
+	args []string,
+	startOpts runproc.StartOptions,
+) error {
+	javaSpec := &runproc.JavaLaunchSpec{
+		WorkDir:     workDir,
+		JVMArgs:     append([]string(nil), target.JVMArgs...),
+		ProgramArgs: append([]string(nil), args...),
+		Shorten:     target.Shorten,
+	}
+	var cmdSummary string
+	if project.Kind == javarun.Source {
+		path := util.ResolvePath(target.File, project.Root)
+		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() || filepath.Ext(path) != ".java" {
+			return i18n.Errorf("Java source file must be an existing .java file: %q", path)
+		}
+		resolved, err := resolveJavaInfoAt(project.Root)
+		if err != nil {
+			return err
+		}
+		javaSpec.Mode = "source"
+		javaSpec.JavaCmd, javaSpec.JavaHome, javaSpec.JavaVersion = resolved.JavaCmd, resolved.Home, resolved.Version
+		javaSpec.Entry = path
+		cmdSummary = resolved.JavaCmd + " " + path
+	} else {
+		cfg, err := javaMavenConfig(projectDir)
+		if err != nil {
+			return err
+		}
+		build, err := javarun.MavenBuildCommand(cmd.Context(), cfg, target.Module)
+		if err != nil {
+			return err
+		}
+		var buildArgs []string
+		if len(build.Args) > 1 {
+			buildArgs = append([]string(nil), build.Args[1:]...)
+		}
+		javaSpec.Mode = "maven"
+		javaSpec.JavaCmd, javaSpec.JavaHome, javaSpec.JavaVersion = cfg.JavaCmd, cfg.JDKHome, cfg.JavaSelection.Version
+		javaSpec.Entry = target.Main
+		javaSpec.MavenModule = target.Module
+		javaSpec.MavenBuild = &runproc.ExecSpec{
+			Executable: build.Path,
+			Args:       buildArgs,
+			Dir:        build.Dir,
+			Env:        append([]string(nil), build.Env...),
+		}
+		cmdSummary = cfg.JavaCmd + " " + target.Main
+	}
+
+	instanceName := o.detach.name
+	if instanceName == "" {
+		instanceName = runproc.DeriveName(target.Name, target.DisplayEntry())
+	}
+	launchSpec := runproc.LaunchSpec{
+		Kind:        runproc.KindJava,
+		Name:        instanceName,
+		Target:      target.Name,
+		ProjectRoot: runproc.ResolveProjectRoot(project.Root, deps.userHomeDir()),
+		CommandLine: cmdSummary,
+		Java:        javaSpec,
+	}
+	mgr := newRunManager(deps.userHomeDir())
+	inst, err := mgr.Start(cmd.Context(), launchSpec, startOpts)
+	if err != nil {
+		return err
+	}
+	return writeStartedInstance(cmd, inst, o.detach.jsonOut)
 }

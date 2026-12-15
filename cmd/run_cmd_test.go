@@ -1,0 +1,201 @@
+package cmd
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"tavi/internal/config"
+	"tavi/internal/javarun"
+	"tavi/internal/runproc"
+)
+
+func buildCmdTestBinary(t *testing.T) string {
+	t.Helper()
+	name := "tavi-cmd-test"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	bin := filepath.Join(t.TempDir(), name)
+	build := exec.Command("go", "build", "-o", bin, "..")
+	out, err := build.CombinedOutput()
+	if err != nil {
+		t.Fatalf("build tavi binary failed: %v\n%s", err, string(out))
+	}
+	return bin
+}
+
+func TestRunDetachFlagValidation(t *testing.T) {
+	original := deps
+	t.Cleanup(func() { deps = original })
+	deps = baseTestDeps()
+	deps.getwd = func() (string, error) { return t.TempDir(), nil }
+
+	for _, args := range [][]string{
+		{"run", "cmd", "--name", "demo", "--", "echo", "hi"},
+		{"run", "cmd", "--wait", "--", "echo", "hi"},
+		{"run", "cmd", "-d", "--dry-run", "--", "echo", "hi"},
+		{"run", "cmd", "-d", "--list"},
+		{"run", "java", "--replace"},
+		{"run", "java", "-d", "--wait=bad"},
+		{"run", "stop"},
+		{"run", "stop", "--all", "api"},
+		{"run", "logs", "api", "-f", "--json"},
+	} {
+		var out bytes.Buffer
+		err := Execute(context.Background(), args, strings.NewReader(""), &out, &out)
+		if err == nil {
+			t.Fatalf("expected validation error for %v", args)
+		}
+	}
+}
+
+func TestRunHelpSubcommandsHaveNoSideEffects(t *testing.T) {
+	original := deps
+	t.Cleanup(func() { deps = original })
+	deps = baseTestDeps()
+	deps.getwd = func() (string, error) { t.Fatal("help read working directory"); return "", nil }
+
+	for _, args := range [][]string{
+		{"run", "--help"},
+		{"run", "java", "--help"},
+		{"run", "cmd", "--help"},
+		{"run", "ps", "--help"},
+		{"run", "logs", "--help"},
+		{"run", "stop", "--help"},
+		{"run", "kill", "--help"},
+		{"run", "restart", "--help"},
+		{"run", "prune", "--help"},
+	} {
+		var out bytes.Buffer
+		if err := Execute(context.Background(), args, strings.NewReader(""), &out, &out); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		if !strings.Contains(out.String(), "tavi run") {
+			t.Fatalf("%v: missing command usage prefix:\n%s", args, out.String())
+		}
+	}
+}
+
+func TestRunManagedCLIFlow(t *testing.T) {
+	bin := buildCmdTestBinary(t)
+	stateDir := t.TempDir()
+	base := ""
+	if runtime.GOOS == "darwin" {
+		base = "/tmp"
+	}
+	runtimeDir, err := os.MkdirTemp(base, "trc-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(runtimeDir) })
+	root := t.TempDir()
+
+	filename := "devserver"
+	script := "#!/bin/sh\necho \"hello-managed $1\"\nsleep 30\n"
+	if runtime.GOOS == "windows" {
+		filename += ".cmd"
+		script = "@echo off\r\necho hello-managed %~1\r\npowershell -NoProfile -Command \"Start-Sleep -Seconds 30\"\r\n"
+	}
+	if err := os.MkdirAll(filepath.Dir(config.Path(root, javarun.ConfigFile)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, filename), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	settings := `[cmd.targets.dev]
+command = "./` + filename + `"
+args = ["from-config"]
+`
+	if err := os.WriteFile(config.Path(root, javarun.ConfigFile), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	origDeps := deps
+	origFactory := newRunManager
+	t.Cleanup(func() {
+		deps = origDeps
+		newRunManager = origFactory
+	})
+	deps.getwd = func() (string, error) { return root, nil }
+	newRunManager = func(string) *runproc.Manager {
+		return &runproc.Manager{
+			StateDir:   stateDir,
+			RuntimeDir: runtimeDir,
+			Binary:     bin,
+		}
+	}
+
+	execCLI := func(args ...string) (string, error) {
+		var out, errBuf bytes.Buffer
+		err := Execute(context.Background(), args, strings.NewReader(""), &out, &errBuf)
+		return out.String(), err
+	}
+
+	// Start in background with --wait and --json.
+	startOut, err := execCLI("run", "cmd", "--target", "dev", "-d", "--wait=10s", "--json")
+	if err != nil {
+		t.Fatalf("start failed: %v, out=%s", err, startOut)
+	}
+	var started runproc.Instance
+	if err := json.Unmarshal([]byte(startOut), &started); err != nil {
+		t.Fatalf("decode start json: %v, raw=%s", err, startOut)
+	}
+	t.Cleanup(func() {
+		_, _ = execCLI("run", "kill", "--all", "--global")
+	})
+	if started.Name != "dev" || started.Status != runproc.StatusRunning {
+		t.Fatalf("unexpected started instance: %+v", started)
+	}
+
+	// ps --json lists the running instance.
+	psOut, err := execCLI("run", "ps", "--json")
+	if err != nil {
+		t.Fatalf("ps failed: %v", err)
+	}
+	var listed []runproc.Instance
+	if err := json.Unmarshal([]byte(psOut), &listed); err != nil || len(listed) != 1 || listed[0].ID != started.ID {
+		t.Fatalf("unexpected ps output: %v, raw=%s", err, psOut)
+	}
+
+	// Wait briefly for log flush and check logs command.
+	deadline := time.Now().Add(3 * time.Second)
+	var logsOut string
+	for time.Now().Before(deadline) {
+		logsOut, err = execCLI("run", "logs", "dev", "--tail", "20")
+		if err == nil && strings.Contains(logsOut, "hello-managed from-config") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !strings.Contains(logsOut, "hello-managed from-config") {
+		t.Fatalf("expected log line, got err=%v out=%q", err, logsOut)
+	}
+
+	// Stop via name.
+	stopOut, err := execCLI("run", "stop", "dev", "--json")
+	if err != nil {
+		t.Fatalf("stop failed: %v, out=%s", err, stopOut)
+	}
+	var stopped runproc.Instance
+	if err := json.Unmarshal([]byte(stopOut), &stopped); err != nil || stopped.Status != runproc.StatusStopped {
+		t.Fatalf("unexpected stop result: %v, raw=%s", err, stopOut)
+	}
+
+	// Prune removes stopped record.
+	pruneOut, err := execCLI("run", "prune", "--json")
+	if err != nil {
+		t.Fatalf("prune failed: %v", err)
+	}
+	var pruned []runproc.Instance
+	if err := json.Unmarshal([]byte(pruneOut), &pruned); err != nil || len(pruned) != 1 {
+		t.Fatalf("unexpected prune result: %v, raw=%s", err, pruneOut)
+	}
+}
