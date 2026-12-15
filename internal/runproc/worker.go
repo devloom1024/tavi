@@ -162,6 +162,9 @@ func RunWorker(ctx context.Context, stdin io.Reader) error {
 	go w.serveIPC()
 
 	w.runLifecycle()
+	// Close the log file before the IPC drain sleep so Windows callers (e.g. prune right after stop)
+	// do not encounter sharing violations on output.log.
+	_ = logWriter.Close()
 
 	// Brief drain window so any in-flight IPC stop/wait response flushes cleanly before closing listener.
 	time.Sleep(150 * time.Millisecond)
@@ -354,6 +357,7 @@ func (w *workerRuntime) runManagedChild(cmd *exec.Cmd) {
 		return
 	}
 
+	_ = w.logs.Close()
 	finished := time.Now().UTC()
 	w.updateState(func(st *diskState) {
 		st.ExitCode = &code
@@ -369,6 +373,7 @@ func (w *workerRuntime) runManagedChild(cmd *exec.Cmd) {
 
 func (w *workerRuntime) finishWithError(err error) {
 	_, _ = fmt.Fprintf(w.logs, "[tavi] error: %v\n", err)
+	_ = w.logs.Close()
 	code := 1
 	var coded interface{ ExitCode() int }
 	if errors.As(err, &coded) {
@@ -384,6 +389,7 @@ func (w *workerRuntime) finishWithError(err error) {
 }
 
 func (w *workerRuntime) finishStopped(code *int) {
+	_ = w.logs.Close()
 	finished := time.Now().UTC()
 	w.updateState(func(st *diskState) {
 		st.Status = StatusStopped

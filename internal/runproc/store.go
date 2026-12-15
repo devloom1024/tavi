@@ -223,7 +223,20 @@ func (s store) reconcile(st diskState) diskState {
 }
 
 func (s store) removeInstance(id string) error {
-	return os.RemoveAll(s.instanceDir(id))
+	dir := s.instanceDir(id)
+	var err error
+	attempts := 1
+	if runtime.GOOS == "windows" {
+		attempts = 20
+	}
+	for i := 0; i < attempts; i++ {
+		err = os.RemoveAll(dir)
+		if err == nil || os.IsNotExist(err) {
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return err
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {

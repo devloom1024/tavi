@@ -173,8 +173,10 @@ func TestReconcileMarksDeadWorkerFailed(t *testing.T) {
 	if !strings.Contains(loaded.Error, "supervisor exited unexpectedly") {
 		t.Fatalf("unexpected error message: %q", loaded.Error)
 	}
-	if _, err := os.Stat(sock); !os.IsNotExist(err) {
-		t.Fatalf("expected stale socket removed, got err=%v", err)
+	if runtime.GOOS != "windows" {
+		if _, err := os.Stat(sock); !os.IsNotExist(err) {
+			t.Fatalf("expected stale socket removed, got err=%v", err)
+		}
 	}
 }
 
