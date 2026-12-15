@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.0](https://github.com/devloom1024/tavi/compare/v0.5.0...v0.6.0) (2026-12-15)
+
+
+### Features
+
+* **update:** add automatic system proxy discovery and --proxy/--no-proxy flags ([38f6077](https://github.com/devloom1024/tavi/commit/38f6077b6b81c2e8f335bca414ec4b8994ed155d))
+* **update:** add automatic system proxy discovery and --proxy/--no-proxy flags ([a8c3410](https://github.com/devloom1024/tavi/commit/a8c34109101df484d7982824e495d37663ce038c))
+
 ## [0.5.0](https://github.com/devloom1024/tavi/compare/v0.4.0...v0.5.0) (2026-12-15)
 
 
