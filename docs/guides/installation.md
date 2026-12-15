@@ -37,13 +37,15 @@ curl -fsSL https://raw.githubusercontent.com/devloom1024/tavi/main/install.cmd -
 安装后可直接使用 `tavi update` 从 GitHub Releases 检查并更新当前可执行文件：
 
 ```bash
-tavi update                    # 检查并更新到最新版本
-tavi update --check            # 仅检查是否有新版本
-tavi update --version v0.1.0   # 安装或切换到指定版本
-tavi update --force            # 强制覆盖（含相同版本或 dev 开发构建）
+tavi update                               # 检查并更新到最新版本（自动识别环境变量与系统代理）
+tavi update --check                       # 仅检查是否有新版本
+tavi update --version v0.5.0              # 安装或切换到指定版本
+tavi update --proxy http://127.0.0.1:7890 # 显式指定代理（支持 http、https、socks5）
+tavi update --no-proxy                    # 禁用所有代理设置并直连
+tavi update --force                       # 强制覆盖（含相同版本或 dev 开发构建）
 ```
 
-更新过程会通过 `checksums.txt` 验证 SHA-256，并在同目录原子替换可执行文件（Windows 会先重命名运行中的 `tavi.exe` 再落盘新文件）。
+代理优先级为：`--no-proxy` > `--proxy` > 环境变量（`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY`）> 系统代理自动发现（macOS `scutil --proxy`、Windows Internet Settings 注册表、Linux GNOME 手动代理）> 直连。更新过程会通过 `checksums.txt` 验证 SHA-256，并在同目录原子替换可执行文件（Windows 会先重命名运行中的 `tavi.exe` 再落盘新文件）。
 
 ## 从源码安装并验证
 

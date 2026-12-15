@@ -547,5 +547,13 @@
   "Wait until the restarted process enters running state (default 30s)": "Wait until the restarted process enters running state (default 30s)",
   "Remove exited managed process records and logs": "Remove exited managed process records and logs",
   "Prune exited managed processes across all projects": "Prune exited managed processes across all projects",
-  "Pruned managed processes": "Pruned managed processes"
+  "Pruned managed processes": "Pruned managed processes",
+  "Use a specific proxy URL (http, https, socks5)": "Use a specific proxy URL (http, https, socks5)",
+  "Disable all proxy settings and connect directly": "Disable all proxy settings and connect directly",
+  "--proxy cannot be combined with --no-proxy": "--proxy cannot be combined with --no-proxy",
+  "invalid proxy URL %q": "invalid proxy URL %q",
+  "unsupported proxy scheme %q in %q": "unsupported proxy scheme %q in %q",
+  "Proxy: %s (%s)\n": "Proxy: %s (%s)\n",
+  "command line": "command line",
+  "system proxy": "system proxy"
 }

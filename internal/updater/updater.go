@@ -20,7 +20,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"time"
 
 	"tavi/internal/i18n"
 )
@@ -39,6 +38,8 @@ type Options struct {
 	TargetVersion  string
 	CheckOnly      bool
 	Force          bool
+	ProxyURL       string
+	NoProxy        bool
 	Repo           string
 	BaseURL        string
 	APIBaseURL     string
@@ -57,6 +58,8 @@ type Result struct {
 	UpdateAvailable bool
 	ExecutablePath  string
 	AssetName       string
+	ProxyURL        string
+	ProxySource     string
 }
 
 type semver struct {
@@ -200,9 +203,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		return Result{}, err
 	}
 
-	client := opts.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 2 * time.Minute}
+	client, proxyURL, proxySource, err := buildHTTPClient(ctx, opts, baseURL)
+	if err != nil {
+		return Result{}, err
 	}
 	token := strings.TrimSpace(opts.Token)
 	if token == "" {
@@ -229,6 +232,8 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	result := Result{
 		CurrentVersion: currentDisplay,
 		TargetVersion:  targetTag,
+		ProxyURL:       proxyURL,
+		ProxySource:    proxySource,
 	}
 
 	if opts.CheckOnly {

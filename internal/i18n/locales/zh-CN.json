@@ -547,5 +547,13 @@
   "Wait until the restarted process enters running state (default 30s)": "等待重启后的进程进入运行状态（默认 30s）",
   "Remove exited managed process records and logs": "清理已退出的受管进程记录和日志",
   "Prune exited managed processes across all projects": "清理所有项目下已退出的受管进程",
-  "Pruned managed processes": "已清理受管进程数"
+  "Pruned managed processes": "已清理受管进程数",
+  "Use a specific proxy URL (http, https, socks5)": "指定代理地址（支持 http、https、socks5）",
+  "Disable all proxy settings and connect directly": "禁用所有代理设置并直接连接",
+  "--proxy cannot be combined with --no-proxy": "--proxy 不能与 --no-proxy 一起使用",
+  "invalid proxy URL %q": "无效的代理地址 %q",
+  "unsupported proxy scheme %q in %q": "不支持的代理协议 %q（位于 %q）",
+  "Proxy: %s (%s)\n": "代理：%s（%s）\n",
+  "command line": "命令行指定",
+  "system proxy": "系统代理"
 }
