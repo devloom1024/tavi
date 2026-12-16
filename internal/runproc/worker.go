@@ -36,8 +36,11 @@ type ipcResponse struct {
 type workerRuntime struct {
 	bootstrap workerBootstrap
 	store     store
+	mode      Mode
+	fgIO      ForegroundIO
 	logs      *RotatingWriter
 	listener  net.Listener
+	ipcWG     sync.WaitGroup
 
 	mu           sync.Mutex
 	state        diskState
@@ -45,6 +48,7 @@ type workerRuntime struct {
 	stopReason   bool
 	buildCancel  context.CancelFunc
 	activeHandle *process.Handle
+	runErr       error
 }
 
 // RunWorker executes the hidden `tavi __run_worker` supervisor process.
@@ -79,6 +83,7 @@ func RunWorker(ctx context.Context, stdin io.Reader) error {
 				ShortID:     shortIDOf(boot.ID),
 				Name:        boot.Spec.Name,
 				Kind:        boot.Spec.Kind,
+				Mode:        ModeBackground,
 				Target:      boot.Spec.Target,
 				ProjectRoot: boot.Spec.ProjectRoot,
 				WorkDir:     boot.Spec.WorkDir(),
@@ -122,6 +127,7 @@ func RunWorker(ctx context.Context, stdin io.Reader) error {
 			ShortID:     shortIDOf(boot.ID),
 			Name:        boot.Spec.Name,
 			Kind:        boot.Spec.Kind,
+			Mode:        ModeBackground,
 			Target:      boot.Spec.Target,
 			ProjectRoot: boot.Spec.ProjectRoot,
 			WorkDir:     boot.Spec.WorkDir(),
@@ -145,6 +151,7 @@ func RunWorker(ctx context.Context, stdin io.Reader) error {
 	w := &workerRuntime{
 		bootstrap: boot,
 		store:     st,
+		mode:      ModeBackground,
 		logs:      logWriter,
 		listener:  ln,
 		state:     initial,
@@ -159,7 +166,7 @@ func RunWorker(ctx context.Context, stdin io.Reader) error {
 		w.requestStop(false, process.DefaultGracePeriod)
 	}()
 
-	go w.serveIPC()
+	w.startIPC()
 
 	w.runLifecycle()
 	// Close the log file before the IPC drain sleep so Windows callers (e.g. prune right after stop)
@@ -168,6 +175,7 @@ func RunWorker(ctx context.Context, stdin io.Reader) error {
 
 	// Brief drain window so any in-flight IPC stop/wait response flushes cleanly before closing listener.
 	time.Sleep(150 * time.Millisecond)
+	w.stopIPC(150 * time.Millisecond)
 	return nil
 }
 
@@ -176,7 +184,9 @@ func (w *workerRuntime) updateState(fn func(*diskState)) Instance {
 	fn(&w.state)
 	w.state.UpdatedAt = time.Now().UTC()
 	snapshot := w.state
-	_ = w.store.saveState(snapshot)
+	if w.store.stateDir != "" && snapshot.ID != "" {
+		_ = w.store.saveState(snapshot)
+	}
 	close(w.notify)
 	w.notify = make(chan struct{})
 	w.mu.Unlock()
@@ -263,7 +273,11 @@ func (w *workerRuntime) runJava(spec *JavaLaunchSpec) {
 			buildCmd.Env = append([]string(nil), spec.MavenBuild.Env...)
 		}
 
-		classpath, err := javarun.MavenClasspathContext(buildCtx, buildCmd, spec.MavenModule, w.logs)
+		var buildOut io.Writer = w.logs
+		if w.mode == ModeForeground {
+			buildOut = w.fgIO.Stderr
+		}
+		classpath, err := javarun.MavenClasspathContext(buildCtx, buildCmd, spec.MavenModule, buildOut)
 
 		w.mu.Lock()
 		w.buildCancel = nil
@@ -272,6 +286,11 @@ func (w *workerRuntime) runJava(spec *JavaLaunchSpec) {
 		cancel()
 
 		if stopped {
+			if err != nil {
+				w.runErr = err
+			} else {
+				w.runErr = context.Canceled
+			}
 			w.finishStopped(exitCodePtr(err))
 			return
 		}
@@ -295,22 +314,31 @@ func (w *workerRuntime) runJava(spec *JavaLaunchSpec) {
 }
 
 func (w *workerRuntime) runManagedChild(cmd *exec.Cmd) {
-	cmd.Stdin = nil
-	cmd.Stdout = w.logs
-	cmd.Stderr = w.logs
+	execOpts := process.ExecOptions{
+		IsolatePgid: true,
+		HideWindow:  true,
+	}
+	if w.mode == ModeForeground {
+		cmd.Stdin = w.fgIO.Stdin
+		cmd.Stdout = w.fgIO.Stdout
+		cmd.Stderr = w.fgIO.Stderr
+		execOpts = process.ExecOptions{}
+	} else {
+		cmd.Stdin = nil
+		cmd.Stdout = w.logs
+		cmd.Stderr = w.logs
+	}
 
 	w.mu.Lock()
 	if w.stopReason {
 		w.mu.Unlock()
+		w.runErr = context.Canceled
 		w.finishStopped(nil)
 		return
 	}
 	w.mu.Unlock()
 
-	handle, err := process.StartManaged(cmd, process.ExecOptions{
-		IsolatePgid: true,
-		HideWindow:  true,
-	})
+	handle, err := process.StartManaged(cmd, execOpts)
 	if err != nil {
 		w.finishWithError(err)
 		return
@@ -347,8 +375,10 @@ func (w *workerRuntime) runManagedChild(cmd *exec.Cmd) {
 		var exitErr *exec.ExitError
 		if process.AsExitError(waitErr, &exitErr) {
 			code = exitErr.ExitCode()
+			w.runErr = process.ExitCodeError{Code: code, Err: waitErr}
 		} else {
 			code = 1
+			w.runErr = waitErr
 		}
 	}
 
@@ -357,7 +387,9 @@ func (w *workerRuntime) runManagedChild(cmd *exec.Cmd) {
 		return
 	}
 
-	_ = w.logs.Close()
+	if w.logs != nil {
+		_ = w.logs.Close()
+	}
 	finished := time.Now().UTC()
 	w.updateState(func(st *diskState) {
 		st.ExitCode = &code
@@ -372,8 +404,11 @@ func (w *workerRuntime) runManagedChild(cmd *exec.Cmd) {
 }
 
 func (w *workerRuntime) finishWithError(err error) {
-	_, _ = fmt.Fprintf(w.logs, "[tavi] error: %v\n", err)
-	_ = w.logs.Close()
+	w.runErr = err
+	if w.logs != nil {
+		_, _ = fmt.Fprintf(w.logs, "[tavi] error: %v\n", err)
+		_ = w.logs.Close()
+	}
 	code := 1
 	var coded interface{ ExitCode() int }
 	if errors.As(err, &coded) {
@@ -389,7 +424,9 @@ func (w *workerRuntime) finishWithError(err error) {
 }
 
 func (w *workerRuntime) finishStopped(code *int) {
-	_ = w.logs.Close()
+	if w.logs != nil {
+		_ = w.logs.Close()
+	}
 	finished := time.Now().UTC()
 	w.updateState(func(st *diskState) {
 		st.Status = StatusStopped
@@ -451,13 +488,48 @@ func (w *workerRuntime) waitFor(timeout time.Duration, pred func(Instance) bool)
 	}
 }
 
+func (w *workerRuntime) startIPC() {
+	if w.listener == nil {
+		return
+	}
+	w.ipcWG.Add(1)
+	go func() {
+		defer w.ipcWG.Done()
+		w.serveIPC()
+	}()
+}
+
+func (w *workerRuntime) stopIPC(drain time.Duration) {
+	if w.listener == nil {
+		return
+	}
+	_ = w.listener.Close()
+	done := make(chan struct{})
+	go func() {
+		w.ipcWG.Wait()
+		close(done)
+	}()
+	if drain <= 0 {
+		<-done
+		return
+	}
+	select {
+	case <-done:
+	case <-time.After(drain):
+	}
+}
+
 func (w *workerRuntime) serveIPC() {
 	for {
 		conn, err := w.listener.Accept()
 		if err != nil {
 			return
 		}
-		go w.handleConn(conn)
+		w.ipcWG.Add(1)
+		go func(c net.Conn) {
+			defer w.ipcWG.Done()
+			w.handleConn(c)
+		}(conn)
 	}
 }
 

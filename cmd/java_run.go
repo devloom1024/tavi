@@ -282,6 +282,18 @@ func (o *javaRunOptions) launch(cmd *cobra.Command, project javarun.Project, tar
 	if o.detach.detach {
 		return o.launchDetached(cmd, project, target, projectDir, workDir, args, startOpts)
 	}
+	if !o.dryRun {
+		launchSpec, err := o.buildLaunchSpec(cmd, project, target, projectDir, workDir, args)
+		if err != nil {
+			return err
+		}
+		mgr := newRunManager(deps.userHomeDir())
+		return mgr.RunForeground(cmd.Context(), launchSpec, runproc.ForegroundIO{
+			Stdin:  cmd.InOrStdin(),
+			Stdout: cmd.OutOrStdout(),
+			Stderr: cmd.ErrOrStderr(),
+		})
+	}
 
 	spec := javarun.LaunchSpec{
 		WorkDir:     workDir,
@@ -425,6 +437,25 @@ func (o *javaRunOptions) launchDetached(
 	args []string,
 	startOpts runproc.StartOptions,
 ) error {
+	launchSpec, err := o.buildLaunchSpec(cmd, project, target, projectDir, workDir, args)
+	if err != nil {
+		return err
+	}
+	mgr := newRunManager(deps.userHomeDir())
+	inst, err := mgr.Start(cmd.Context(), launchSpec, startOpts)
+	if err != nil {
+		return err
+	}
+	return writeStartedInstance(cmd, inst, o.detach.jsonOut)
+}
+
+func (o *javaRunOptions) buildLaunchSpec(
+	cmd *cobra.Command,
+	project javarun.Project,
+	target javarun.Target,
+	projectDir, workDir string,
+	args []string,
+) (runproc.LaunchSpec, error) {
 	javaSpec := &runproc.JavaLaunchSpec{
 		WorkDir:     workDir,
 		JVMArgs:     append([]string(nil), target.JVMArgs...),
@@ -435,11 +466,11 @@ func (o *javaRunOptions) launchDetached(
 	if project.Kind == javarun.Source {
 		path := util.ResolvePath(target.File, project.Root)
 		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() || filepath.Ext(path) != ".java" {
-			return i18n.Errorf("Java source file must be an existing .java file: %q", path)
+			return runproc.LaunchSpec{}, i18n.Errorf("Java source file must be an existing .java file: %q", path)
 		}
 		resolved, err := resolveJavaInfoAt(project.Root)
 		if err != nil {
-			return err
+			return runproc.LaunchSpec{}, err
 		}
 		javaSpec.Mode = "source"
 		javaSpec.JavaCmd, javaSpec.JavaHome, javaSpec.JavaVersion = resolved.JavaCmd, resolved.Home, resolved.Version
@@ -448,11 +479,11 @@ func (o *javaRunOptions) launchDetached(
 	} else {
 		cfg, err := javaMavenConfig(projectDir)
 		if err != nil {
-			return err
+			return runproc.LaunchSpec{}, err
 		}
 		build, err := javarun.MavenBuildCommand(cmd.Context(), cfg, target.Module)
 		if err != nil {
-			return err
+			return runproc.LaunchSpec{}, err
 		}
 		var buildArgs []string
 		if len(build.Args) > 1 {
@@ -475,18 +506,12 @@ func (o *javaRunOptions) launchDetached(
 	if instanceName == "" {
 		instanceName = runproc.DeriveName(target.Name, target.DisplayEntry())
 	}
-	launchSpec := runproc.LaunchSpec{
+	return runproc.LaunchSpec{
 		Kind:        runproc.KindJava,
 		Name:        instanceName,
 		Target:      target.Name,
 		ProjectRoot: runproc.ResolveProjectRoot(project.Root, deps.userHomeDir()),
 		CommandLine: cmdSummary,
 		Java:        javaSpec,
-	}
-	mgr := newRunManager(deps.userHomeDir())
-	inst, err := mgr.Start(cmd.Context(), launchSpec, startOpts)
-	if err != nil {
-		return err
-	}
-	return writeStartedInstance(cmd, inst, o.detach.jsonOut)
+	}, nil
 }

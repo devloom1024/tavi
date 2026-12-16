@@ -103,7 +103,11 @@ func (h *Handle) Terminate(grace time.Duration) error {
 	default:
 	}
 
-	_ = signalUnixTree(h.pid, h.isolated, syscall.SIGTERM)
+	var descendants []int
+	if !h.isolated {
+		descendants = unixDescendants(h.pid)
+	}
+	_ = signalUnixTargets(h.pid, h.isolated, descendants, syscall.SIGTERM)
 	timer := time.NewTimer(grace)
 	defer timer.Stop()
 
@@ -115,7 +119,11 @@ func (h *Handle) Terminate(grace time.Duration) error {
 		}
 		return nil
 	case <-timer.C:
-		return h.Kill()
+		err := h.Kill()
+		if !h.isolated {
+			signalPIDs(descendants, syscall.SIGKILL)
+		}
+		return err
 	}
 }
 
@@ -124,17 +132,25 @@ func (h *Handle) Kill() error {
 	if h == nil || h.pid <= 0 {
 		return nil
 	}
-	err := signalUnixTree(h.pid, h.isolated, syscall.SIGKILL)
-	if errors.Is(err, syscall.ESRCH) {
-		return nil
+	var descendants []int
+	if !h.isolated {
+		descendants = unixDescendants(h.pid)
 	}
-	return err
+	return signalUnixTargets(h.pid, h.isolated, descendants, syscall.SIGKILL)
 }
 
 // Close releases platform resources held by the handle.
 func (h *Handle) Close() {}
 
 func signalUnixTree(pid int, isolated bool, sig syscall.Signal) error {
+	var descendants []int
+	if !isolated {
+		descendants = unixDescendants(pid)
+	}
+	return signalUnixTargets(pid, isolated, descendants, sig)
+}
+
+func signalUnixTargets(pid int, isolated bool, descendants []int, sig syscall.Signal) error {
 	if pid <= 0 {
 		return nil
 	}
@@ -144,9 +160,62 @@ func signalUnixTree(pid int, isolated bool, sig syscall.Signal) error {
 	}
 	err := syscall.Kill(target, sig)
 	if errors.Is(err, syscall.ESRCH) {
-		return nil
+		err = nil
+	}
+	if !isolated {
+		signalPIDs(descendants, sig)
 	}
 	return err
+}
+
+func signalPIDs(pids []int, sig syscall.Signal) {
+	self := os.Getpid()
+	for i := len(pids) - 1; i >= 0; i-- {
+		pid := pids[i]
+		if pid <= 0 || pid == self {
+			continue
+		}
+		_ = syscall.Kill(pid, sig)
+	}
+}
+
+func unixDescendants(rootPID int) []int {
+	if rootPID <= 0 {
+		return nil
+	}
+	out, err := exec.Command("ps", "-eo", "pid=,ppid=").Output()
+	if err != nil {
+		return nil
+	}
+	children := make(map[int][]int)
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			continue
+		}
+		pid, err1 := strconv.Atoi(fields[0])
+		ppid, err2 := strconv.Atoi(fields[1])
+		if err1 != nil || err2 != nil || pid <= 0 {
+			continue
+		}
+		children[ppid] = append(children[ppid], pid)
+	}
+	var result []int
+	seen := map[int]bool{rootPID: true}
+	queue := []int{rootPID}
+	for len(queue) > 0 {
+		curr := queue[0]
+		queue = queue[1:]
+		for _, child := range children[curr] {
+			if seen[child] {
+				continue
+			}
+			seen[child] = true
+			result = append(result, child)
+			queue = append(queue, child)
+		}
+	}
+	return result
 }
 
 // ConfigureDetached configures cmd to run in a detached session without a controlling terminal.

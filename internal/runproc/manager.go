@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"strings"
@@ -115,6 +116,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec, opts StartOptions)
 			ShortID:     shortID,
 			Name:        spec.Name,
 			Kind:        spec.Kind,
+			Mode:        ModeBackground,
 			Target:      spec.Target,
 			ProjectRoot: spec.ProjectRoot,
 			WorkDir:     spec.WorkDir(),
@@ -296,12 +298,133 @@ func startFailedWithLogs(inst Instance) error {
 	}
 }
 
+// RunForeground executes a launch specification directly attached to the caller's terminal
+// while registering an in-process supervisor IPC endpoint so other terminals can observe
+// (`tavi run ps`) and terminate (`tavi run stop` / `tavi run kill`) it.
+// Foreground state is ephemeral and cleaned up automatically when execution finishes.
+func (m *Manager) RunForeground(ctx context.Context, spec LaunchSpec, ioStreams ForegroundIO) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if name, err := ValidateName(spec.Name); err == nil {
+		spec.Name = name
+	} else {
+		spec.Name = DeriveName(spec.Target, spec.Name)
+	}
+	spec.ProjectRoot = normalizePath(spec.ProjectRoot)
+
+	id := randomHex(8)
+	token := randomHex(16)
+	shortID := shortIDOf(id)
+	now := time.Now().UTC()
+
+	st := m.store()
+	var endpoint string
+	var ln net.Listener
+	tracked := false
+
+	if m.StateDir != "" && m.RuntimeDir != "" {
+		if err := process.ProtectDir(m.RuntimeDir); err == nil {
+			ep := process.LocalEndpoint(m.RuntimeDir, "tavi-run", shortID)
+			if listener, listenErr := process.ListenLocal(ep); listenErr == nil {
+				initial := diskState{
+					Instance: Instance{
+						ID:          id,
+						ShortID:     shortID,
+						Name:        spec.Name,
+						Kind:        spec.Kind,
+						Mode:        ModeForeground,
+						Target:      spec.Target,
+						ProjectRoot: spec.ProjectRoot,
+						WorkDir:     spec.WorkDir(),
+						CommandLine: spec.CommandLine,
+						Status:      StatusStarting,
+						WorkerPID:   os.Getpid(),
+						CreatedAt:   now,
+						UpdatedAt:   now,
+					},
+					Endpoint: ep,
+					Token:    token,
+				}
+				if saveErr := st.saveState(initial); saveErr == nil {
+					endpoint = ep
+					ln = listener
+					tracked = true
+				} else {
+					_ = listener.Close()
+					process.RemoveEndpoint(ep)
+				}
+			}
+		}
+	}
+
+	w := &workerRuntime{
+		bootstrap: workerBootstrap{
+			ID:         id,
+			Token:      token,
+			StateDir:   m.StateDir,
+			RuntimeDir: m.RuntimeDir,
+			Endpoint:   endpoint,
+			Spec:       spec,
+		},
+		mode:     ModeForeground,
+		fgIO:     ioStreams,
+		listener: ln,
+		state: diskState{
+			Instance: Instance{
+				ID:          id,
+				ShortID:     shortID,
+				Name:        spec.Name,
+				Kind:        spec.Kind,
+				Mode:        ModeForeground,
+				Target:      spec.Target,
+				ProjectRoot: spec.ProjectRoot,
+				WorkDir:     spec.WorkDir(),
+				CommandLine: spec.CommandLine,
+				Status:      StatusStarting,
+				WorkerPID:   os.Getpid(),
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			},
+			Endpoint: endpoint,
+			Token:    token,
+		},
+		notify: make(chan struct{}),
+	}
+	if tracked {
+		w.store = st
+		w.startIPC()
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			w.requestStop(false, process.DefaultGracePeriod)
+		case <-stopDone:
+		}
+	}()
+
+	w.runLifecycle()
+	close(stopDone)
+
+	if tracked {
+		w.stopIPC(250 * time.Millisecond)
+		process.RemoveEndpoint(endpoint)
+		_ = st.removeInstance(id)
+	}
+	return w.runErr
+}
+
 func (m *Manager) findActiveByName(projectRoot, name string) (*Instance, error) {
 	states, err := m.store().listStates()
 	if err != nil {
 		return nil, err
 	}
 	for _, st := range states {
+		if st.IsForeground() {
+			continue
+		}
 		if st.Status.Active() && sameProject(st.ProjectRoot, projectRoot) && st.Name == name {
 			inst := st.Instance
 			return &inst, nil
@@ -465,6 +588,9 @@ func (m *Manager) stopOrKill(ctx context.Context, inst Instance, force bool, tim
 	}
 	st, err := m.store().loadState(inst.ID)
 	if err != nil {
+		if os.IsNotExist(err) && inst.IsForeground() {
+			return markForegroundStopped(inst), nil
+		}
 		return inst, err
 	}
 	if !st.Status.Active() {
@@ -491,6 +617,9 @@ func (m *Manager) stopOrKill(ctx context.Context, inst Instance, force bool, tim
 	deadline := time.Now().Add(timeout + 2*time.Second)
 	for time.Now().Before(deadline) {
 		latest, loadErr := m.store().loadState(inst.ID)
+		if loadErr != nil && os.IsNotExist(loadErr) && st.IsForeground() {
+			return markForegroundStopped(st.Instance), nil
+		}
 		if loadErr == nil && !latest.Status.Active() {
 			return latest.Instance, nil
 		}
@@ -501,7 +630,12 @@ func (m *Manager) stopOrKill(ctx context.Context, inst Instance, force bool, tim
 		}
 	}
 
-	// Fallback: force-kill worker if still alive and reconcile.
+	// Fallback: force-kill child/worker if still alive and reconcile.
+	if st.ChildPID > 0 && process.IsAlive(st.ChildPID) {
+		if p, findErr := os.FindProcess(st.ChildPID); findErr == nil {
+			_ = p.Kill()
+		}
+	}
 	if st.WorkerPID > 0 && process.IsAlive(st.WorkerPID) {
 		if p, findErr := os.FindProcess(st.WorkerPID); findErr == nil {
 			_ = p.Kill()
@@ -510,13 +644,33 @@ func (m *Manager) stopOrKill(ctx context.Context, inst Instance, force bool, tim
 	}
 	latest, loadErr := m.store().loadState(inst.ID)
 	if loadErr != nil {
+		if os.IsNotExist(loadErr) && st.IsForeground() {
+			return markForegroundStopped(st.Instance), nil
+		}
 		return st.Instance, loadErr
 	}
 	return latest.Instance, nil
 }
 
+func markForegroundStopped(inst Instance) Instance {
+	now := time.Now().UTC()
+	inst.Status = StatusStopped
+	if inst.FinishedAt == nil {
+		inst.FinishedAt = &now
+	}
+	inst.UpdatedAt = now
+	return inst
+}
+
 // Restart stops an instance (if active) and starts a new instance from its persisted spec.json.
 func (m *Manager) Restart(ctx context.Context, inst Instance, opts StartOptions) (Instance, error) {
+	if inst.IsForeground() {
+		return Instance{}, &CodedError{
+			Code:    ErrCodeStartFailed,
+			Message: fmt.Sprintf("cannot restart foreground instance %q (%s); start with --detach to manage restarts", inst.Name, inst.ShortID),
+			Exit:    2,
+		}
+	}
 	spec, err := m.store().loadSpec(inst.ID)
 	if err != nil {
 		return Instance{}, &CodedError{

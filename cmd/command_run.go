@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"text/tabwriter"
@@ -47,7 +48,7 @@ func newCommandRun() *cobra.Command {
 				if detach.detach {
 					return launchDetachedCommandTarget(c, dir, "", target, detach, startOpts)
 				}
-				return launchCommandTarget(c, dir, target, dryRun)
+				return launchCommandTarget(c, dir, "", target, dryRun)
 			}
 			cfg, err := javarun.LoadCommands(dir, deps.userHomeDir())
 			if err != nil {
@@ -75,7 +76,7 @@ func newCommandRun() *cobra.Command {
 			if detach.detach {
 				return launchDetachedCommandTarget(c, cfg.Root, name, target, detach, startOpts)
 			}
-			return launchCommandTarget(c, cfg.Root, target, dryRun)
+			return launchCommandTarget(c, cfg.Root, name, target, dryRun)
 		},
 	}
 	command.Flags().StringVar(&name, "target", "", "Select a configured command target")
@@ -107,7 +108,7 @@ func listCommandTargets(c *cobra.Command, cfg javarun.CommandConfig) error {
 	return table.Flush()
 }
 
-func launchCommandTarget(c *cobra.Command, root string, target javarun.CommandTarget, dryRun bool) error {
+func launchCommandTarget(c *cobra.Command, root, targetName string, target javarun.CommandTarget, dryRun bool) error {
 	if err := target.Validate(); err != nil {
 		return err
 	}
@@ -126,14 +127,13 @@ func launchCommandTarget(c *cobra.Command, root string, target javarun.CommandTa
 		_, err := fmt.Fprintf(c.OutOrStdout(), "%q %q\n", executable, target.Args)
 		return err
 	}
-	command.Stdin, command.Stdout, command.Stderr = c.InOrStdin(), c.OutOrStdout(), c.ErrOrStderr()
-	if len(target.Env) > 0 {
-		command.Env = command.Environ()
-		for _, key := range slices.Sorted(maps.Keys(target.Env)) {
-			command.Env = append(command.Env, key+"="+target.Env[key])
-		}
-	}
-	return process.ExecManaged(c.Context(), command, process.ExecOptions{})
+	spec := buildCommandLaunchSpec(root, targetName, "", dir, executable, target, command)
+	mgr := newRunManager(deps.userHomeDir())
+	return mgr.RunForeground(c.Context(), spec, runproc.ForegroundIO{
+		Stdin:  c.InOrStdin(),
+		Stdout: c.OutOrStdout(),
+		Stderr: c.ErrOrStderr(),
+	})
 }
 
 func launchDetachedCommandTarget(c *cobra.Command, root, targetName string, target javarun.CommandTarget, detach detachOptions, startOpts runproc.StartOptions) error {
@@ -148,11 +148,21 @@ func launchDetachedCommandTarget(c *cobra.Command, root, targetName string, targ
 	if err != nil {
 		return err
 	}
-	instanceName := detach.name
+	spec := buildCommandLaunchSpec(root, targetName, detach.name, dir, executable, target, command)
+	mgr := newRunManager(deps.userHomeDir())
+	inst, err := mgr.Start(c.Context(), spec, startOpts)
+	if err != nil {
+		return err
+	}
+	return writeStartedInstance(c, inst, detach.jsonOut)
+}
+
+func buildCommandLaunchSpec(root, targetName, customName, dir, executable string, target javarun.CommandTarget, command *exec.Cmd) runproc.LaunchSpec {
+	instanceName := customName
 	if instanceName == "" {
 		instanceName = runproc.DeriveName(targetName, target.Command)
 	}
-	spec := runproc.LaunchSpec{
+	return runproc.LaunchSpec{
 		Kind:        runproc.KindCmd,
 		Name:        instanceName,
 		Target:      targetName,
@@ -165,10 +175,4 @@ func launchDetachedCommandTarget(c *cobra.Command, root, targetName string, targ
 			Env:        maps.Clone(target.Env),
 		},
 	}
-	mgr := newRunManager(deps.userHomeDir())
-	inst, err := mgr.Start(c.Context(), spec, startOpts)
-	if err != nil {
-		return err
-	}
-	return writeStartedInstance(c, inst, detach.jsonOut)
 }

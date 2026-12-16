@@ -23,7 +23,8 @@
 
 1. **Maven 目标后台启动默认异步返回**：`tavi run java -d` 在完成配置校验并拉起 Worker 后默认立即返回（状态为 `building`），不卡住 Agent；提供 `--wait[=<duration>]` 供需要等待构建完成并进入 `running` 的场景使用。
 2. **合并日志流与滚动上限**：后台受管进程的 `stdout` 与 `stderr` 默认合并写入单一 `output.log`，保留时间先后顺序；单文件上限 `10MB`，最多保留 `1` 份滚动备份 `output.log.1`（单实例总日志上限 `20MB`）。
-3. **同项目同名实例互斥**：同一项目根目录（或当前目录）下不允许同时运行两个同名活跃实例，重复启动报错（`INSTANCE_ALREADY_RUNNING`，退出码 `2`）并提示使用 `--replace` 或 `tavi run restart`。
+3. **同项目同名实例互斥（后台模式）**：同一项目根目录（或当前目录）下不允许同时运行两个同名活跃后台实例，重复启动报错（`INSTANCE_ALREADY_RUNNING`，退出码 `2`）并提示使用 `--replace` 或 `tavi run restart`。前台实例不做同名互斥，也不与后台实例的 `--replace` 互相干扰。
+4. **前台轻量受管模式（`mode = fg`）**：前台运行（不带 `-d`）不再是“不可见”的孤立执行，而是在当前 CLI 进程内复用 `workerRuntime` 注册临时 `state.json` 与本地 IPC 端点，使另一终端可通过 `tavi run ps` 观测并通过 `tavi run stop` / `tavi run kill` 终止；同时保持直连终端 TTY（不写 `output.log`）、退出自动清理记录，且明确拒绝 `logs` 与 `restart`。
 
 ---
 
@@ -48,12 +49,12 @@ func ExecManaged(ctx context.Context, cmd *exec.Cmd, opts ExecOptions) error
 | --- | --- | --- |
 | **Windows（所有场景）** | `CreateJobObject` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`；以 `CREATE_SUSPENDED` 创建子进程并加入 Job 后再恢复主线程（保留控制台交互） | 取消时等待短暂退出机会，随后关闭 Job 句柄 / `TerminateJobObject` 终止整棵进程树 |
 | **Unix（非 TTY：Agent / 管道 / CI）** | `SysProcAttr{Setpgid: true}` | `ctx.Done()` 时向 `-pgid` 发送 `SIGTERM`，等待 `GracePeriod`（默认 5s），超时后向 `-pgid` 发送 `SIGKILL` |
-| **Unix（交互式 TTY）** | 保持与终端同一前台进程组（避免子进程读 stdin 触发 `SIGTTIN` 挂起，并保留原生 `Ctrl+C` 分发） | 捕获 `ctx.Done()` 时若子进程仍在运行，转发 `SIGTERM` 并在 `GracePeriod` 后强杀 |
+| **Unix（交互式 TTY）** | 保持与终端同一前台进程组（避免子进程读 stdin 触发 `SIGTTIN` 挂起，并保留原生 `Ctrl+C` 分发） | 捕获取消或 IPC `stop`/`kill` 时先收集子孙进程 PID，向直接子进程及其子孙进程转发 `SIGTERM`，并在 `GracePeriod` 后强杀 |
 
 ### 3.3 接入点
-- `cmd/command_run.go`：`launchCommandTarget` 改用 `process.ExecManaged`。
-- `cmd/java_run.go`：`runJavaProcess` 改用 `process.ExecManaged`。
-- `internal/javarun/maven.go`：`MavenClasspath` 执行 Maven 构建时改用 `process.ExecManaged`。
+- `cmd/command_run.go`：`launchCommandTarget` 经由 `runproc.Manager.RunForeground`（底层使用 `process.StartManaged`）执行前台命令，在保留原生 TTY 与退出码的同时提供跨终端观测与停杀。
+- `cmd/java_run.go`：非 `--dry-run` 前台执行经由 `runproc.Manager.RunForeground` 执行（含 Maven 构建阶段与 JVM 运行阶段）。
+- `internal/javarun/maven.go`：`MavenClasspath` 执行 Maven 构建时使用 `process.ExecManaged`。
 
 ---
 
@@ -91,14 +92,18 @@ tavi run
   - 默认限定当前工作目录所属项目（优先匹配 `config.run.toml` 根目录 → `GitRoot` → 当前目录，经 `EvalSymlinks` 规范化）；加 `--all` 时放开为本机全局查找。
   - 匹配顺序：① 精确完整 ID / 8 位短 ID；② 精确 `name`；③ 唯一 ID 前缀。
   - 找不到返回 `INSTANCE_NOT_FOUND`（退出码 `1`）；命中多条返回 `INSTANCE_AMBIGUOUS`（退出码 `2`），不阻塞等待交互输入。
+- **状态列表（`tavi run ps`）**
+  - 输出包含 `Mode` 列（`fg` / `bg`），同时展示运行中的前台实例与后台受管实例（及后台历史退出记录）。
 - **日志查看（`tavi run logs <instance>`）**
   - `-n, --tail <lines>`：默认输出末尾 `100` 行，`0` 表示输出当前保留的全部日志。
   - `-f, --follow`：持续跟随新输出；当目标实例进入终态（`exited` / `failed` / `stopped`）且剩余日志读取完毕后自动退出。
+  - 对前台实例（`mode = fg`）执行时直接返回明确提示，说明日志输出在其前台终端、未落盘。
 - **停止与强杀（`tavi run stop` / `tavi run kill`）**
-  - 传入 `<instance>` 停止单个实例；传入 `--all` 停止当前项目下全部活跃实例；`--all --global` 停止本机所有项目下的活跃实例。
-  - `stop` 支持 `--timeout`（默认 `5s`），Unix 先发 `SIGTERM` 超时再 `SIGKILL` 整组；Windows 通过 Job Object 终止整棵进程树。
+  - 传入 `<instance>` 停止单个实例（前后台均可）；传入 `--all` 停止当前项目下全部活跃实例；`--all --global` 停止本机所有项目下的活跃实例。
+  - `stop` 支持 `--timeout`（默认 `5s`），Unix 先发 `SIGTERM` 超时再 `SIGKILL` 整棵进程树；Windows 通过 Job Object 终止整棵进程树。
 - **重启（`tavi run restart <instance>`）**
-  - 读取实例持久化保存的 `spec.json`，停止旧实例后以原配置、原参数、原名称拉起新实例；Maven Java 目标自动重新编译运行最新代码。
+  - 读取后台实例持久化保存的 `spec.json`，停止旧实例后以原配置、原参数、原名称拉起新实例；Maven Java 目标自动重新编译运行最新代码。
+  - 对前台实例（`mode = fg`）执行时明确拒绝，提示使用 `--detach` 后台启动以支持重启。
 - **清理（`tavi run prune`）**
   - 删除当前项目（加 `--all` 为全局）所有已处于终态（`exited` / `failed` / `stopped`）的实例目录与日志。
 
@@ -130,7 +135,7 @@ flowchart LR
 ### 5.3 状态机与自愈
 
 - 状态枚举：`starting`、`building`、`running`、`stopping`、`stopped`、`exited`、`failed`。
-- **Reconcile（异常死亡自愈）**：读取 `state.json` 时若记录仍为活跃态但 `process.IsAlive(worker_pid)` 为 `false`，自动将状态修正为 `failed`（附带说明 `supervisor exited unexpectedly`）并清理残留 IPC socket。
+- **Reconcile（异常死亡自愈）**：读取 `state.json` 时若记录仍为活跃态但 `process.IsAlive(worker_pid)` 为 `false`，后台实例自动修正为 `failed`（附带说明 `supervisor exited unexpectedly`）并清理残留 IPC socket；前台实例（`mode = fg`）直接清理残留状态目录与 IPC socket，避免历史垃圾堆积。
 
 ### 5.4 目录布局、IPC 与并发安全
 
@@ -163,12 +168,27 @@ IPC 采用行分隔 JSON 请求/响应协议，支持方法：
 - `ReadTail`：优先从 `output.log` 末尾反向按块读取最近 N 行；若不足且存在 `output.log.1` 则从旧文件末尾补足。
 - `Follow`：先输出初始 tail，随后每 `100ms` 轮询文件大小与重命名/截断（跨平台无额外依赖）；每轮检测实例状态，一旦实例进入终态且读完剩余字节即自动结束。
 
+### 5.6 前台轻量受管模式（In-Process Foreground Supervision）
+
+前台运行与后台运行共享同一套 `workerRuntime` 状态机与 IPC 协议，但在运行形态和语义上按归属权做了清晰分层：
+
+| 维度 | 前台轻托管（`mode = fg`） | 后台全托管（`mode = bg`，`-d`） |
+| --- | --- | --- |
+| 托管载体 | 当前 CLI 进程内直接运行 `workerRuntime`（`WorkerPID = 当前 CLI PID`） | 脱离终端的独立子进程 `tavi __run_worker` |
+| I/O 与日志 | 直连当前终端 `stdin/stdout/stderr`，保留原生 TTY 与退出码，不写 `output.log` | Pipe 合并重定向至滚动日志 `output.log`（+ `.1`），支持 `tavi run logs` |
+| 生命周期记录 | 仅运行期间在 `ps` 可见；正常退出、`stop`/`kill` 或异常死亡后自动清理 | 退出后保留 `exited`/`failed`/`stopped` 记录供排错，由 `prune` 清理 |
+| 同名并发 | 允许同项目同名并发，且不阻塞或被后台 `--replace` 误杀 | 同项目同名后台实例严格互斥 |
+| `ps` / `stop` / `kill` | 完全支持（含 Maven `building` 阶段中断与跨终端终止） | 完全支持 |
+| `logs` / `restart` | 明确报错提示（不引入跨平台 PTY 代理层，也不擅自变更模式） | 完全支持 |
+
+> **退出排空优化**：`workerRuntime` 使用 `WaitGroup` 追踪在途 IPC 连接。前台正常退出（无 IPC 客户端）时监听关闭后立即返回，零额外等待；若由另一终端的 `stop`/`kill` 触发终止，则短暂等待在途响应刷出后再删除状态目录与 socket。
+
 ---
 
 ## 6. 包结构规划
 
-- `internal/process/`：跨平台进程树托管（`ExecManaged`）、`ProcessAlive`、后台脱离启动（`ConfigureDetached`）、跨平台本地 IPC（Unix Socket / Windows Named Pipe）与文件锁。
-- `internal/runproc/`：受管进程模型、持久化存储与 Reconcile、滚动日志与 Tail/Follow、`__run_worker` 运行时主循环、高层 `Manager`（Start / List / Resolve / Stop / Kill / Restart / Prune）。
+- `internal/process/`：跨平台进程树托管（`ExecManaged` / `StartManaged`，含 Unix 交互式 TTY 子孙进程清理）、`IsAlive`、后台脱离启动（`ConfigureDetached`）、跨平台本地 IPC（Unix Socket / Windows Named Pipe）与文件锁。
+- `internal/runproc/`：受管进程模型（含 `Mode`）、持久化存储与 Reconcile、滚动日志与 Tail/Follow、`__run_worker` 与进程内前台共享运行时、高层 `Manager`（Start / RunForeground / List / Resolve / Stop / Kill / Restart / Prune）。
 - `cmd/`：`run_cmd.go`（`tavi run` 管理子命令）、更新 `java_run.go` 与 `command_run.go`。
 - `main.go`：顶层拦截 `__run_worker`。
 - `internal/i18n/locales/`：补齐全部中英文词条。

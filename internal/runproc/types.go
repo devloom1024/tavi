@@ -2,6 +2,7 @@ package runproc
 
 import (
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
 	"time"
@@ -15,6 +16,20 @@ const (
 	KindCmd  Kind = "cmd"
 	KindJava Kind = "java"
 )
+
+type Mode string
+
+const (
+	ModeBackground Mode = "bg"
+	ModeForeground Mode = "fg"
+)
+
+// ForegroundIO carries the terminal I/O streams attached to a foreground managed process.
+type ForegroundIO struct {
+	Stdin  io.Reader
+	Stdout io.Writer
+	Stderr io.Writer
+}
 
 type Status string
 
@@ -133,6 +148,7 @@ type Instance struct {
 	ShortID     string     `json:"short_id"`
 	Name        string     `json:"name"`
 	Kind        Kind       `json:"kind"`
+	Mode        Mode       `json:"mode,omitempty"`
 	Target      string     `json:"target,omitempty"`
 	ProjectRoot string     `json:"project_root"`
 	WorkDir     string     `json:"workdir"`
@@ -142,11 +158,24 @@ type Instance struct {
 	ChildPID    int        `json:"child_pid,omitempty"`
 	ExitCode    *int       `json:"exit_code,omitempty"`
 	Error       string     `json:"error,omitempty"`
-	LogPath     string     `json:"log_path"`
+	LogPath     string     `json:"log_path,omitempty"`
 	CreatedAt   time.Time  `json:"created_at"`
 	StartedAt   *time.Time `json:"started_at,omitempty"`
 	FinishedAt  *time.Time `json:"finished_at,omitempty"`
 	UpdatedAt   time.Time  `json:"updated_at"`
+}
+
+// EffectiveMode returns the instance execution mode, defaulting to background for legacy records.
+func (i Instance) EffectiveMode() Mode {
+	if i.Mode == ModeForeground {
+		return ModeForeground
+	}
+	return ModeBackground
+}
+
+// IsForeground reports whether the instance is attached to a foreground terminal.
+func (i Instance) IsForeground() bool {
+	return i.Mode == ModeForeground
 }
 
 // diskState adds private IPC coordination fields persisted in state.json (0600) but excluded from public JSON.
