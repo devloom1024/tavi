@@ -1130,8 +1130,14 @@ func (w *workerRuntime) handle(ctx context.Context, c net.Conn) {
 	}
 	defer cancelRequest()
 	res := IPCResponse{Version: 1, ID: req.ID}
+	var shutdown func()
+	locked := true
 	w.Mu.Lock()
-	defer w.Mu.Unlock()
+	defer func() {
+		if locked {
+			w.Mu.Unlock()
+		}
+	}()
 	switch req.Method {
 	case "ping":
 		_ = w.save()
@@ -1276,7 +1282,7 @@ func (w *workerRuntime) handle(ctx context.Context, c net.Conn) {
 		w.State.Forwardings = nil
 		conn := w.Conn
 		listener := w.Listener
-		go func() {
+		shutdown = func() {
 			w.ShellMu.Lock()
 			if w.Shell != nil {
 				_ = w.Shell.Close()
@@ -1285,9 +1291,13 @@ func (w *workerRuntime) handle(ctx context.Context, c net.Conn) {
 			for _, f := range forwarders {
 				_ = f.Close()
 			}
-			_ = conn.Close()
-			_ = listener.Close()
-		}()
+			if conn != nil {
+				_ = conn.Close()
+			}
+			if listener != nil {
+				_ = listener.Close()
+			}
+		}
 	case "kill":
 		w.Draining = true
 		w.stopping.Store(true)
@@ -1299,7 +1309,7 @@ func (w *workerRuntime) handle(ctx context.Context, c net.Conn) {
 		w.State.Forwardings = nil
 		conn := w.Conn
 		listener := w.Listener
-		go func() {
+		shutdown = func() {
 			w.ShellMu.Lock()
 			if w.Shell != nil {
 				_ = w.Shell.Close()
@@ -1308,13 +1318,23 @@ func (w *workerRuntime) handle(ctx context.Context, c net.Conn) {
 			for _, f := range forwarders {
 				_ = f.Close()
 			}
-			_ = conn.Close()
-			_ = listener.Close()
-		}()
+			if conn != nil {
+				_ = conn.Close()
+			}
+			if listener != nil {
+				_ = listener.Close()
+			}
+		}
 	default:
 		res.Error = sshError(CodeWorkerUnavailable, "unknown worker method", 3, nil)
 	}
 	_ = WriteFrame(c, res)
+	w.Mu.Unlock()
+	locked = false
+	if shutdown != nil {
+		_ = c.Close()
+		shutdown()
+	}
 }
 
 func requestContext(parent context.Context, c net.Conn) (context.Context, context.CancelFunc) {
