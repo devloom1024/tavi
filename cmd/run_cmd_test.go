@@ -199,3 +199,139 @@ args = ["from-config"]
 		t.Fatalf("unexpected prune result: %v, raw=%s", err, pruneOut)
 	}
 }
+
+func TestRunForegroundCLIVisibleAndKillable(t *testing.T) {
+	stateDir := t.TempDir()
+	base := ""
+	if runtime.GOOS == "darwin" {
+		base = "/tmp"
+	}
+	runtimeDir, err := os.MkdirTemp(base, "trf-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(runtimeDir) })
+	root := t.TempDir()
+
+	filename := "fgserver"
+	script := "#!/bin/sh\necho \"hello-fg\"\nsleep 30\n"
+	if runtime.GOOS == "windows" {
+		filename += ".cmd"
+		script = "@echo off\r\necho hello-fg\r\npowershell -NoProfile -Command \"Start-Sleep -Seconds 30\"\r\n"
+	}
+	if err := os.MkdirAll(filepath.Dir(config.Path(root, javarun.ConfigFile)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, filename), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	settings := `[cmd.targets.fgdev]
+command = "./` + filename + `"
+`
+	if err := os.WriteFile(config.Path(root, javarun.ConfigFile), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	origDeps := deps
+	origFactory := newRunManager
+	t.Cleanup(func() {
+		deps = origDeps
+		newRunManager = origFactory
+	})
+	deps.getwd = func() (string, error) { return root, nil }
+	newRunManager = func(string) *runproc.Manager {
+		return &runproc.Manager{
+			StateDir:   stateDir,
+			RuntimeDir: runtimeDir,
+		}
+	}
+
+	execCLI := func(args ...string) (string, error) {
+		var out, errBuf bytes.Buffer
+		err := Execute(context.Background(), args, strings.NewReader(""), &out, &errBuf)
+		return out.String(), err
+	}
+
+	fgCtx, fgCancel := context.WithCancel(context.Background())
+	defer fgCancel()
+	var fgOut, fgErr bytes.Buffer
+	fgDone := make(chan error, 1)
+	go func() {
+		fgDone <- Execute(fgCtx, []string{"run", "cmd", "--target", "fgdev"}, strings.NewReader(""), &fgOut, &fgErr)
+	}()
+
+	// Wait until `tavi run ps --json` sees the running foreground instance.
+	var fgInst runproc.Instance
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		psOut, err := execCLI("run", "ps", "--json")
+		if err == nil {
+			var listed []runproc.Instance
+			if json.Unmarshal([]byte(psOut), &listed) == nil && len(listed) == 1 && listed[0].Status == runproc.StatusRunning {
+				fgInst = listed[0]
+				break
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if fgInst.ID == "" {
+		t.Fatal("foreground process did not appear in `tavi run ps`")
+	}
+	if fgInst.Name != "fgdev" || fgInst.Mode != runproc.ModeForeground {
+		t.Fatalf("unexpected foreground instance: %+v", fgInst)
+	}
+
+	// Table output shows Mode column with fg.
+	t.Setenv("TAVI_LANG", "en")
+	tableOut, err := execCLI("run", "ps")
+	if err != nil {
+		t.Fatalf("ps table failed: %v", err)
+	}
+	if !strings.Contains(tableOut, "Mode") || !strings.Contains(tableOut, "fg") || !strings.Contains(tableOut, fgInst.ShortID) {
+		t.Fatalf("unexpected ps table output:\n%s", tableOut)
+	}
+
+	// logs and restart return clear localized errors for foreground instances.
+	for _, lang := range []struct {
+		code        string
+		logsWant    string
+		restartWant string
+	}{
+		{"en", "running in the foreground", "cannot restart foreground instance"},
+		{"zh-CN", "正在前台运行", "无法重启前台实例"},
+	} {
+		t.Setenv("TAVI_LANG", lang.code)
+		if _, err := execCLI("run", "logs", fgInst.ShortID); err == nil || !strings.Contains(err.Error(), lang.logsWant) {
+			t.Fatalf("logs (%s): got %v, want %q", lang.code, err, lang.logsWant)
+		}
+		if _, err := execCLI("run", "restart", fgInst.ShortID); err == nil || !strings.Contains(err.Error(), lang.restartWant) {
+			t.Fatalf("restart (%s): got %v, want %q", lang.code, err, lang.restartWant)
+		}
+	}
+
+	// Kill the foreground instance from another CLI invocation.
+	killOut, err := execCLI("run", "kill", fgInst.ShortID, "--json")
+	if err != nil {
+		t.Fatalf("kill foreground failed: %v, out=%s", err, killOut)
+	}
+	var killed runproc.Instance
+	if err := json.Unmarshal([]byte(killOut), &killed); err != nil || killed.Status != runproc.StatusStopped {
+		t.Fatalf("unexpected kill result: %v, raw=%s", err, killOut)
+	}
+
+	select {
+	case <-fgDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("foreground CLI did not exit after `tavi run kill`")
+	}
+
+	// Foreground record is automatically cleaned up after exit.
+	psAfter, err := execCLI("run", "ps", "--json")
+	if err != nil {
+		t.Fatalf("ps after kill failed: %v", err)
+	}
+	var remaining []runproc.Instance
+	if err := json.Unmarshal([]byte(psAfter), &remaining); err != nil || len(remaining) != 0 {
+		t.Fatalf("expected 0 remaining instances after foreground kill, got %v, raw=%s", err, psAfter)
+	}
+}

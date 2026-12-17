@@ -82,9 +82,11 @@ tavi run cmd -- pnpm --version
 - Maven 构建目标模块和它依赖的 reactor 模块，并将运行时依赖 classpath 直接写入临时文件。Tavi 另行启动 Java 进程，在命令行超长时按 JDK 版本与路径编码自动缩短参数（`@argfile` 或 `JAR manifest`），保留程序的输入、输出和退出码。Maven 构建日志写到标准错误流。
 - `--dry-run` 打印计划使用的命令。Maven 运行时 classpath 在实际构建时解析。
 
-## 后台受管进程
+## 进程管理（前台与后台）
 
-对开发服务器和后端服务，可以在 `tavi run java` 或 `tavi run cmd` 后加上 `-d`（`--detach`）以后台受管模式启动，并使用统一子命令查看状态、日志与启停：
+前台直接运行的 `tavi run java` 与 `tavi run cmd` 在运行期间同样会显示在 `tavi run ps` 中（`Mode` 为 `fg`），支持从其他终端执行 `tavi run stop` / `tavi run kill` 终止，退出后自动清理记录且保持原生终端交互体验。
+
+对开发服务器和后端服务，可以在 `tavi run java` 或 `tavi run cmd` 后加上 `-d`（`--detach`）以后台受管模式（`Mode` 为 `bg`）启动，并使用统一子命令查看状态、日志与启停：
 
 ```text
 tavi run java --target api -d

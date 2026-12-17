@@ -361,3 +361,237 @@ func TestManagerEndToEndLifecycle(t *testing.T) {
 		t.Fatalf("expected 0 remaining instances after prune, got %v, %+v", err, remaining)
 	}
 }
+
+func TestReconcileRemovesDeadForegroundInstance(t *testing.T) {
+	stateDir := t.TempDir()
+	st := store{stateDir: stateDir}
+	now := time.Now().UTC().Add(-time.Minute)
+	sock := filepath.Join(t.TempDir(), "stale-fg.sock")
+	if err := os.WriteFile(sock, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dead := diskState{
+		Instance: Instance{
+			ID:          "feedface12345678",
+			ShortID:     "feedface",
+			Name:        "stale-fg",
+			Kind:        KindCmd,
+			Mode:        ModeForeground,
+			ProjectRoot: "/tmp/demo",
+			WorkDir:     "/tmp/demo",
+			Status:      StatusRunning,
+			WorkerPID:   99999999,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		},
+		Endpoint: sock,
+	}
+	if err := st.saveState(dead); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.loadState("feedface12345678"); !os.IsNotExist(err) {
+		t.Fatalf("expected stale foreground instance to be removed, got err=%v", err)
+	}
+	if _, err := os.Stat(st.instanceDir("feedface12345678")); !os.IsNotExist(err) {
+		t.Fatalf("expected instance directory removed, got err=%v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if _, err := os.Stat(sock); !os.IsNotExist(err) {
+			t.Fatalf("expected stale socket removed, got err=%v", err)
+		}
+	}
+}
+
+func TestRunForegroundAutoCleansAndPreservesExitCode(t *testing.T) {
+	mgr := &Manager{
+		StateDir:   t.TempDir(),
+		RuntimeDir: shortTestRuntimeDir(t),
+	}
+	projectDir := t.TempDir()
+
+	makeSpec := func(scriptWin, scriptUnix string) LaunchSpec {
+		if runtime.GOOS == "windows" {
+			return LaunchSpec{
+				Kind:        KindCmd,
+				Name:        "short-cmd",
+				ProjectRoot: projectDir,
+				Cmd: &CmdLaunchSpec{
+					Executable: "cmd",
+					Args:       []string{"/c", scriptWin},
+					WorkDir:    projectDir,
+				},
+			}
+		}
+		return LaunchSpec{
+			Kind:        KindCmd,
+			Name:        "short-cmd",
+			ProjectRoot: projectDir,
+			Cmd: &CmdLaunchSpec{
+				Executable: "sh",
+				Args:       []string{"-c", scriptUnix},
+				WorkDir:    projectDir,
+			},
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	err := mgr.RunForeground(context.Background(), makeSpec("echo fg-ok", "echo fg-ok"), ForegroundIO{
+		Stdin:  strings.NewReader(""),
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if err != nil {
+		t.Fatalf("RunForeground ok failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "fg-ok") {
+		t.Fatalf("expected stdout 'fg-ok', got %q", stdout.String())
+	}
+	if list, err := mgr.List(projectDir, false, "all"); err != nil || len(list) != 0 {
+		t.Fatalf("expected foreground state auto-cleaned after normal exit, got err=%v list=%+v", err, list)
+	}
+
+	err = mgr.RunForeground(context.Background(), makeSpec("exit /b 5", "exit 5"), ForegroundIO{
+		Stdin:  strings.NewReader(""),
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	var coded interface{ ExitCode() int }
+	if !errors.As(err, &coded) || coded.ExitCode() != 5 {
+		t.Fatalf("expected exit code 5, got %v", err)
+	}
+	if list, err := mgr.List(projectDir, false, "all"); err != nil || len(list) != 0 {
+		t.Fatalf("expected foreground state auto-cleaned after failed exit, got err=%v list=%+v", err, list)
+	}
+}
+
+func TestRunForegroundVisibleConcurrentAndKillable(t *testing.T) {
+	bin := buildTestTaviBinary(t)
+	mgr := &Manager{
+		StateDir:   t.TempDir(),
+		RuntimeDir: shortTestRuntimeDir(t),
+		Binary:     bin,
+	}
+	projectDir := t.TempDir()
+
+	makeSleepSpec := func(name string) LaunchSpec {
+		if runtime.GOOS == "windows" {
+			return LaunchSpec{
+				Kind:        KindCmd,
+				Name:        name,
+				ProjectRoot: projectDir,
+				Cmd: &CmdLaunchSpec{
+					Executable: "powershell",
+					Args:       []string{"-NoProfile", "-Command", "Write-Output 'fg-ready'; Start-Sleep -Seconds 30"},
+					WorkDir:    projectDir,
+				},
+			}
+		}
+		return LaunchSpec{
+			Kind:        KindCmd,
+			Name:        name,
+			ProjectRoot: projectDir,
+			Cmd: &CmdLaunchSpec{
+				Executable: "sh",
+				Args:       []string{"-c", "echo fg-ready; sleep 30"},
+				WorkDir:    projectDir,
+			},
+		}
+	}
+
+	// Launch two concurrent foreground instances with the SAME name in the same project.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	done1 := make(chan error, 1)
+	var out1 bytes.Buffer
+	go func() {
+		done1 <- mgr.RunForeground(ctx1, makeSleepSpec("dev-server"), ForegroundIO{
+			Stdin:  strings.NewReader(""),
+			Stdout: &out1,
+			Stderr: &out1,
+		})
+	}()
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	done2 := make(chan error, 1)
+	var out2 bytes.Buffer
+	go func() {
+		done2 <- mgr.RunForeground(ctx2, makeSleepSpec("dev-server"), ForegroundIO{
+			Stdin:  strings.NewReader(""),
+			Stdout: &out2,
+			Stderr: &out2,
+		})
+	}()
+
+	var listed []Instance
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		list, err := mgr.List(projectDir, false, "running")
+		if err == nil && len(list) == 2 && list[0].Status == StatusRunning && list[1].Status == StatusRunning {
+			listed = list
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if len(listed) != 2 {
+		t.Fatalf("expected 2 concurrent running foreground instances, got %+v", listed)
+	}
+	for _, inst := range listed {
+		if inst.Mode != ModeForeground || !inst.IsForeground() || inst.LogPath != "" || inst.ChildPID <= 0 {
+			t.Fatalf("unexpected foreground instance metadata: %+v", inst)
+		}
+	}
+
+	// Restarting a foreground instance must be rejected.
+	if _, err := mgr.Restart(context.Background(), listed[0], StartOptions{}); err == nil {
+		t.Fatal("expected Restart to reject foreground instance")
+	}
+
+	// Background start with the same name must NOT conflict with foreground instances.
+	bgInst, err := mgr.Start(context.Background(), makeSleepSpec("dev-server"), StartOptions{Wait: true, WaitTimeout: 10 * time.Second})
+	if err != nil {
+		t.Fatalf("background Start should not conflict with foreground instance: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = mgr.Kill(context.Background(), bgInst)
+	})
+	if bgInst.EffectiveMode() != ModeBackground {
+		t.Fatalf("expected background mode, got %+v", bgInst)
+	}
+
+	// Kill first foreground instance by ID; stop second gracefully.
+	killed, err := mgr.Kill(context.Background(), listed[0])
+	if err != nil {
+		t.Fatalf("Kill foreground instance failed: %v", err)
+	}
+	if killed.Status != StatusStopped {
+		t.Fatalf("expected status stopped after kill, got %+v", killed)
+	}
+	stopped, err := mgr.Stop(context.Background(), listed[1], 3*time.Second)
+	if err != nil {
+		t.Fatalf("Stop foreground instance failed: %v", err)
+	}
+	if stopped.Status != StatusStopped {
+		t.Fatalf("expected status stopped after stop, got %+v", stopped)
+	}
+
+	for i, ch := range []chan error{done1, done2} {
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("foreground runner %d did not exit after stop/kill", i+1)
+		}
+	}
+
+	if process.IsAlive(listed[0].ChildPID) || process.IsAlive(listed[1].ChildPID) {
+		t.Fatalf("expected foreground child PIDs dead: %d, %d", listed[0].ChildPID, listed[1].ChildPID)
+	}
+
+	// Foreground records must be auto-cleaned, leaving only the background instance.
+	remaining, err := mgr.List(projectDir, false, "all")
+	if err != nil || len(remaining) != 1 || remaining[0].ID != bgInst.ID {
+		t.Fatalf("expected only background instance remaining, got err=%v list=%+v", err, remaining)
+	}
+}

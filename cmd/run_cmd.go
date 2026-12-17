@@ -67,7 +67,7 @@ func (o detachOptions) validate(cmd *cobra.Command, list, dryRun bool) (runproc.
 func newRunCommand() *cobra.Command {
 	group := &cobra.Command{
 		Use:   "run",
-		Short: "Run application entry points and manage background processes",
+		Short: "Run application entry points and manage processes",
 		Args:  cobra.NoArgs,
 		RunE:  func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
@@ -121,7 +121,7 @@ func newRunPSCommand() *cobra.Command {
 	var status string
 	c := &cobra.Command{
 		Use:   "ps",
-		Short: "List managed background processes",
+		Short: "List managed processes",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			projectRoot := ""
@@ -157,12 +157,12 @@ func writeInstancesTable(cmd *cobra.Command, out io.Writer, instances []runproc.
 	}
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	if showProject {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			t.Text("ID"), t.Text("Name"), t.Text("Kind"), t.Text("Status"),
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			t.Text("ID"), t.Text("Name"), t.Text("Kind"), t.Text("Mode"), t.Text("Status"),
 			t.Text("PID"), t.Text("Uptime"), t.Text("Exit"), t.Text("Project"))
 	} else {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			t.Text("ID"), t.Text("Name"), t.Text("Kind"), t.Text("Status"),
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			t.Text("ID"), t.Text("Name"), t.Text("Kind"), t.Text("Mode"), t.Text("Status"),
 			t.Text("PID"), t.Text("Uptime"), t.Text("Exit"))
 	}
 	now := time.Now()
@@ -179,11 +179,11 @@ func writeInstancesTable(cmd *cobra.Command, out io.Writer, instances []runproc.
 		}
 		uptime := formatInstanceDuration(inst, now)
 		if showProject {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-				inst.ShortID, inst.Name, inst.Kind, inst.Status, pid, uptime, exit, inst.ProjectRoot)
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				inst.ShortID, inst.Name, inst.Kind, inst.EffectiveMode(), inst.Status, pid, uptime, exit, inst.ProjectRoot)
 		} else {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-				inst.ShortID, inst.Name, inst.Kind, inst.Status, pid, uptime, exit)
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				inst.ShortID, inst.Name, inst.Kind, inst.EffectiveMode(), inst.Status, pid, uptime, exit)
 		}
 	}
 	return tw.Flush()
@@ -236,6 +236,9 @@ func newRunLogsCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if inst.IsForeground() || inst.LogPath == "" {
+				return i18n.Errorf("instance %q (%s) is running in the foreground; logs are streamed directly to its terminal", inst.Name, inst.ShortID)
+			}
 			if follow {
 				return runproc.FollowLogs(cmd.Context(), inst.LogPath, tail, func() bool {
 					latest, getErr := mgr.Get(inst.ID)
@@ -268,11 +271,11 @@ func newRunLogsCommand() *cobra.Command {
 }
 
 func newRunStopCommand() *cobra.Command {
-	return newRunTerminateCommand("stop", "Gracefully stop managed background processes", false)
+	return newRunTerminateCommand("stop", "Gracefully stop managed processes", false)
 }
 
 func newRunKillCommand() *cobra.Command {
-	return newRunTerminateCommand("kill", "Forcefully terminate managed background processes", true)
+	return newRunTerminateCommand("kill", "Forcefully terminate managed processes", true)
 }
 
 func newRunTerminateCommand(use, short string, force bool) *cobra.Command {
@@ -388,6 +391,9 @@ func newRunRestartCommand() *cobra.Command {
 			inst, err := mgr.Resolve(args[0], projectRoot, all)
 			if err != nil {
 				return err
+			}
+			if inst.IsForeground() {
+				return i18n.Errorf("cannot restart foreground instance %q (%s); start with --detach to manage restarts", inst.Name, inst.ShortID)
 			}
 			restarted, err := mgr.Restart(cmd.Context(), inst, opts)
 			if err != nil {

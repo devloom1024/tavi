@@ -139,7 +139,11 @@ func (s store) loadState(id string) (diskState, error) {
 	if st.ShortID == "" {
 		st.ShortID = shortIDOf(st.ID)
 	}
-	return s.reconcile(st), nil
+	reconciled, keep := s.reconcile(st)
+	if !keep {
+		return diskState{}, os.ErrNotExist
+	}
+	return reconciled, nil
 }
 
 func (s store) saveSpec(id string, spec LaunchSpec) error {
@@ -195,18 +199,26 @@ func (s store) listStates() ([]diskState, error) {
 	return results, nil
 }
 
-// reconcile marks stale active instances as failed if their supervisor worker PID is no longer alive.
-func (s store) reconcile(st diskState) diskState {
+// reconcile marks stale active background instances as failed if their supervisor worker PID
+// is no longer alive, and cleans up stale dead foreground instances automatically.
+func (s store) reconcile(st diskState) (diskState, bool) {
 	if !st.Status.Active() {
-		return st
+		return st, true
 	}
 	// Give a brand-new starting record a brief window before its worker PID is populated.
 	if st.WorkerPID <= 0 {
 		if time.Since(st.CreatedAt) < 5*time.Second {
-			return st
+			return st, true
 		}
 	} else if process.IsAlive(st.WorkerPID) {
-		return st
+		return st, true
+	}
+	if st.Endpoint != "" {
+		process.RemoveEndpoint(st.Endpoint)
+	}
+	if st.IsForeground() {
+		_ = s.removeInstance(st.ID)
+		return st, false
 	}
 	now := time.Now().UTC()
 	st.Status = StatusFailed
@@ -215,11 +227,8 @@ func (s store) reconcile(st diskState) diskState {
 	}
 	st.FinishedAt = &now
 	st.UpdatedAt = now
-	if st.Endpoint != "" {
-		process.RemoveEndpoint(st.Endpoint)
-	}
 	_ = s.saveState(st)
-	return st
+	return st, true
 }
 
 func (s store) removeInstance(id string) error {
