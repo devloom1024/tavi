@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/devloom1024/tavi/compare/v0.6.0...v0.7.0) (2026-12-17)
+
+
+### Features
+
+* **run:** track foreground processes in ps and allow cross-terminal stop/kill ([#15](https://github.com/devloom1024/tavi/issues/15)) ([f6f8e9c](https://github.com/devloom1024/tavi/commit/f6f8e9cd251e995be690cae43909b5ff332b0226))
+
 ## [0.6.0](https://github.com/devloom1024/tavi/compare/v0.5.0...v0.6.0) (2026-12-15)
 
 
