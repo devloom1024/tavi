@@ -89,9 +89,9 @@ tavi run
   - `--wait[=<duration>]`：等待实例进入 `running` 状态（默认超时 `30s`；不带值时默认为 `30s`）。仅与 `-d` 组合使用。若等待期间构建失败或进程立即退出，直接返回非零错误并附带末尾日志诊断。
   - `--json`：输出结构化 JSON（仅后台模式或管理命令使用）。
 - **实例定位 `<instance>`**
-  - 默认限定当前工作目录所属项目（优先匹配 `config.run.toml` 根目录 → `GitRoot` → 当前目录，经 `EvalSymlinks` 规范化）；加 `--all` 时放开为本机全局查找。
-  - 匹配顺序：① 精确完整 ID / 8 位短 ID；② 精确 `name`；③ 唯一 ID 前缀。
-  - 找不到返回 `INSTANCE_NOT_FOUND`（退出码 `1`）；命中多条返回 `INSTANCE_AMBIGUOUS`（退出码 `2`），不阻塞等待交互输入。
+  - 优先跨项目精确匹配完整 ID 或 8 位短 ID。短 ID 冲突时返回 `INSTANCE_AMBIGUOUS`（退出码 `2`），列出完整 ID 与项目路径。
+  - 再按精确名称、唯一 ID 前缀的顺序匹配。默认限定当前工作目录所属项目（依次查找 `config.run.toml` 根目录、Git 根目录、当前目录）。`logs` 和 `restart` 加 `--all`、`stop` 和 `kill` 加 `--global` 时跨项目匹配。
+  - 找不到返回 `INSTANCE_NOT_FOUND`（退出码 `1`）。若只有其他项目匹配，单个候选给出项目路径和完整 ID 命令，多个候选提示通过 `tavi run ps --all --status all` 查看。匹配有歧义时返回 `INSTANCE_AMBIGUOUS`，不等待交互输入。
 - **状态列表（`tavi run ps`）**
   - 输出包含 `Mode` 列（`fg` / `bg`），同时展示运行中的前台实例与后台受管实例（及后台历史退出记录）。
 - **日志查看（`tavi run logs <instance>`）**

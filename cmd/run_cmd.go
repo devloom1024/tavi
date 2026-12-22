@@ -92,6 +92,27 @@ func currentRunProjectRoot() (string, error) {
 	return runproc.ResolveProjectRoot(dir, deps.userHomeDir()), nil
 }
 
+func resolveRunInstance(cmd *cobra.Command, mgr *runproc.Manager, query, root string, global bool, scopeFlag string) (runproc.Instance, error) {
+	inst, err := mgr.Resolve(query, root, global)
+	coded, ok := err.(*runproc.CodedError)
+	if !ok || coded.Code != runproc.ErrCodeNotFound || coded.Exit != 1 {
+		return inst, err
+	}
+
+	t := commandTranslator(cmd)
+	switch len(coded.Candidates) {
+	case 0:
+		coded.Message = t.Sprintf("instance %q not found", query)
+	case 1:
+		match := coded.Candidates[0]
+		coded.Message = t.Sprintf("instance %q was not found in this project. Found a match in %q. Use tavi run %s %s or add %s to search all projects",
+			query, match.ProjectRoot, cmd.Name(), match.ID, scopeFlag)
+	default:
+		coded.Message = t.Sprintf("instance %q was not found in this project. Found %d matches in other projects. Run tavi run ps --all --status all to check projects and IDs", query, len(coded.Candidates))
+	}
+	return inst, coded
+}
+
 func writeRunJSON(w io.Writer, value any) error {
 	data, err := json.Marshal(value)
 	if err != nil {
@@ -232,7 +253,7 @@ func newRunLogsCommand() *cobra.Command {
 				}
 			}
 			mgr := newRunManager(deps.userHomeDir())
-			inst, err := mgr.Resolve(args[0], projectRoot, all)
+			inst, err := resolveRunInstance(cmd, mgr, args[0], projectRoot, all, "--all")
 			if err != nil {
 				return err
 			}
@@ -312,7 +333,7 @@ func newRunTerminateCommand(use, short string, force bool) *cobra.Command {
 				}
 				targets = list
 			} else {
-				inst, err := mgr.Resolve(args[0], projectRoot, global)
+				inst, err := resolveRunInstance(cmd, mgr, args[0], projectRoot, global, "--global")
 				if err != nil {
 					return err
 				}
@@ -388,7 +409,7 @@ func newRunRestartCommand() *cobra.Command {
 				}
 			}
 			mgr := newRunManager(deps.userHomeDir())
-			inst, err := mgr.Resolve(args[0], projectRoot, all)
+			inst, err := resolveRunInstance(cmd, mgr, args[0], projectRoot, all, "--all")
 			if err != nil {
 				return err
 			}

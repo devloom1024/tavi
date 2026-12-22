@@ -101,7 +101,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec, opts StartOptions)
 		return Instance{}, &CodedError{Code: ErrCodeStartFailed, Message: fmt.Sprintf("prepare runtime directory: %v", err), Exit: 1, Cause: err}
 	}
 
-	id := randomHex(8)    // 16 hex chars
+	id := randomHex(8)     // 16 hex chars
 	token := randomHex(16) // 32 hex chars
 	shortID := shortIDOf(id)
 	endpoint := process.LocalEndpoint(m.RuntimeDir, "tavi-run", shortID)
@@ -480,13 +480,14 @@ func (m *Manager) Get(id string) (Instance, error) {
 	return st.Instance, nil
 }
 
-// Resolve locates a single instance by exact ID / short ID, exact name, or unique ID prefix.
+// Resolve matches exact IDs and short IDs globally. Names and other ID prefixes
+// stay project-scoped unless allProjects is set.
 func (m *Manager) Resolve(query, projectRoot string, allProjects bool) (Instance, error) {
 	q := strings.TrimSpace(query)
 	if q == "" {
 		return Instance{}, &CodedError{Code: ErrCodeNotFound, Message: "instance identifier is required", Exit: 2}
 	}
-	instances, err := m.List(projectRoot, allProjects, "all")
+	instances, err := m.List("", true, "all")
 	if err != nil {
 		return Instance{}, err
 	}
@@ -505,16 +506,24 @@ func (m *Manager) Resolve(query, projectRoot string, allProjects bool) (Instance
 		return Instance{}, ambiguousError(q, exactID)
 	}
 
-	// 2. Exact Name match. If multiple historical exited instances share the same name
-	// and exactly one is active, prefer the active one.
-	var exactName []Instance
-	var activeName []Instance
+	// 2. Prefer an exact name, with active instances ahead of historical ones.
+	// Keep matches outside the scope only for diagnostics.
+	var exactName, activeName, prefixMatches, outside []Instance
 	for _, inst := range instances {
+		if inst.Name != q && !strings.HasPrefix(inst.ID, q) {
+			continue
+		}
+		if !allProjects && projectRoot != "" && !sameProject(inst.ProjectRoot, projectRoot) {
+			outside = append(outside, inst)
+			continue
+		}
 		if inst.Name == q {
 			exactName = append(exactName, inst)
 			if inst.Status.Active() {
 				activeName = append(activeName, inst)
 			}
+		} else {
+			prefixMatches = append(prefixMatches, inst)
 		}
 	}
 	if len(activeName) == 1 {
@@ -536,12 +545,6 @@ func (m *Manager) Resolve(query, projectRoot string, allProjects bool) (Instance
 	}
 
 	// 3. Unique ID prefix match.
-	var prefixMatches []Instance
-	for _, inst := range instances {
-		if strings.HasPrefix(inst.ID, q) {
-			prefixMatches = append(prefixMatches, inst)
-		}
-	}
 	if len(prefixMatches) == 1 {
 		return prefixMatches[0], nil
 	}
@@ -549,17 +552,17 @@ func (m *Manager) Resolve(query, projectRoot string, allProjects bool) (Instance
 		return Instance{}, ambiguousError(q, prefixMatches)
 	}
 
-	return Instance{}, &CodedError{
-		Code:    ErrCodeNotFound,
-		Message: fmt.Sprintf("instance %q not found", q),
-		Exit:    1,
+	message := fmt.Sprintf("instance %q not found", q)
+	if len(outside) > 0 {
+		message = fmt.Sprintf("instance %q not found in this project but matched in other projects", q)
 	}
+	return Instance{}, &CodedError{Code: ErrCodeNotFound, Message: message, Exit: 1, Candidates: outside}
 }
 
 func ambiguousError(query string, candidates []Instance) error {
 	parts := make([]string, 0, len(candidates))
 	for _, c := range candidates {
-		parts = append(parts, fmt.Sprintf("%s (%s, %s)", c.ShortID, c.Name, c.Status))
+		parts = append(parts, fmt.Sprintf("%s (%s, %s, %q)", c.ID, c.Name, c.Status, c.ProjectRoot))
 	}
 	return &CodedError{
 		Code:       ErrCodeAmbiguous,
