@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.1](https://github.com/devloom1024/tavi/compare/v0.7.0...v0.7.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **run:** resolve exact instance IDs across projects and explain scoped misses ([e8e41b9](https://github.com/devloom1024/tavi/commit/e8e41b960a55d1e76a780b124fcc6e09128d4453))
+* **run:** 修复跨项目按实例 ID 查看 Java 和 cmd 后台日志失败 ([15d2823](https://github.com/devloom1024/tavi/commit/15d282374b1f62c7e68cb272d90a9cfaf4fb2e4d))
+
 ## [0.7.0](https://github.com/devloom1024/tavi/compare/v0.6.0...v0.7.0) (2026-12-17)
 
 
