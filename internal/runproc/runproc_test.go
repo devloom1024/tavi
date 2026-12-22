@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -233,6 +234,37 @@ func shortTestRuntimeDir(t *testing.T) string {
 	return dir
 }
 
+// TestManagedServerHelper runs in a child process so readiness does not depend
+// on shell startup time or output buffering on the runner.
+func TestManagedServerHelper(t *testing.T) {
+	if os.Getenv("TAVI_TEST_MANAGED_SERVER") != "1" {
+		return
+	}
+	fmt.Println("server-ready")
+	time.Sleep(30 * time.Second)
+}
+
+func waitForServerLog(t *testing.T, mgr *Manager, inst Instance) {
+	t.Helper()
+	// Running means the child has started, not that it has written its first line.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		lines, err := ReadTail(inst.LogPath, 20)
+		if err != nil {
+			t.Fatalf("read %s: %v", inst.LogPath, err)
+		}
+		if slices.Contains(lines, "server-ready") {
+			return
+		}
+		if time.Now().After(deadline) {
+			latest, getErr := mgr.Get(inst.ID)
+			t.Fatalf("missing server-ready for %s: status=%s error=%q getErr=%v tail=%q",
+				inst.ID, latest.Status, latest.Error, getErr, lines)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func TestManagerEndToEndLifecycle(t *testing.T) {
 	bin := buildTestTaviBinary(t)
 	stateDir := t.TempDir()
@@ -246,29 +278,20 @@ func TestManagerEndToEndLifecycle(t *testing.T) {
 		Binary:     bin,
 	}
 
-	var spec LaunchSpec
-	if runtime.GOOS == "windows" {
-		spec = LaunchSpec{
-			Kind:        KindCmd,
-			Name:        "dev-server",
-			ProjectRoot: projectDir,
-			Cmd: &CmdLaunchSpec{
-				Executable: "powershell",
-				Args:       []string{"-NoProfile", "-Command", "Write-Output 'server-ready'; Start-Sleep -Seconds 30"},
-				WorkDir:    projectDir,
-			},
-		}
-	} else {
-		spec = LaunchSpec{
-			Kind:        KindCmd,
-			Name:        "dev-server",
-			ProjectRoot: projectDir,
-			Cmd: &CmdLaunchSpec{
-				Executable: "sh",
-				Args:       []string{"-c", "echo server-ready; sleep 30"},
-				WorkDir:    projectDir,
-			},
-		}
+	testBinary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := LaunchSpec{
+		Kind:        KindCmd,
+		Name:        "dev-server",
+		ProjectRoot: projectDir,
+		Cmd: &CmdLaunchSpec{
+			Executable: testBinary,
+			Args:       []string{"-test.run=^TestManagedServerHelper$"},
+			Env:        map[string]string{"TAVI_TEST_MANAGED_SERVER": "1"},
+			WorkDir:    projectDir,
+		},
 	}
 
 	ctx := context.Background()
@@ -305,20 +328,7 @@ func TestManagerEndToEndLifecycle(t *testing.T) {
 		t.Fatalf("expected INSTANCE_ALREADY_RUNNING exit 2, got %v", err)
 	}
 
-	// Verify log output.
-	deadline := time.Now().Add(3 * time.Second)
-	foundLog := false
-	for time.Now().Before(deadline) {
-		lines, _ := ReadTail(inst.LogPath, 20)
-		if strings.Contains(strings.Join(lines, "\n"), "server-ready") {
-			foundLog = true
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if !foundLog {
-		t.Fatal("expected 'server-ready' in instance log")
-	}
+	waitForServerLog(t, mgr, inst)
 
 	// Restart replaces the process with a fresh PID and stops the old one.
 	oldPID := inst.ChildPID
@@ -335,6 +345,8 @@ func TestManagerEndToEndLifecycle(t *testing.T) {
 	if process.IsAlive(oldPID) {
 		t.Fatalf("expected old child PID %d to be stopped after restart", oldPID)
 	}
+
+	waitForServerLog(t, mgr, restarted)
 
 	// Stop gracefully terminates the restarted instance.
 	stopped, err := mgr.Stop(ctx, restarted, 3*time.Second)
