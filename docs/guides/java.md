@@ -104,4 +104,6 @@ tavi run prune
 - **Maven 目标异步构建**：`tavi run java -d` 校验配置后立即返回（状态为 `building`），由后台 Supervisor 执行 Maven 编译与运行；需要等待构建完成并进入 `running` 时可加 `--wait`（默认 30s，支持如 `--wait=60s`）。
 - **合并日志与滚动**：后台实例的 `stdout` 和 `stderr` 合并写入受管日志文件，单文件达到 10MB 自动滚动保留 1 份备份；`tavi run logs <instance> -f` 在进程退出后会自动结束。
 - **结构化输出**：后台启动与 `ps`、`logs`、`stop`、`kill`、`restart`、`prune` 均支持 `--json`，便于 Agent 与脚本调用。
-- **项目作用域**：`ps`、`logs`、`stop`、`kill`、`restart`、`prune` 默认只操作当前项目内的实例；跨项目操作可分别使用 `--all`（`stop`/`kill` 使用 `--global`）。
+- **按 ID 操作**。在任意目录都可以用完整 ID 或唯一的 8 位短 ID 执行 `logs`、`stop`、`kill` 和 `restart`。例如，从父目录启动子项目后，可直接执行启动提示中的 `tavi run logs <短 ID> -f`。短 ID 冲突时，命令会列出完整 ID 和项目路径，请改用完整 ID。
+- **按名称或其他 ID 前缀操作**。默认只查当前项目。若只有其他项目匹配，命令会提示如何跨项目查找。`logs` 和 `restart` 可加 `--all`，`stop` 和 `kill` 可加 `--global`。用 `tavi run ps --all --status all` 可查看所有项目的活跃实例和保留的退出记录。
+- **列表与批量操作**。`ps`、`prune`、`stop --all` 和 `kill --all` 默认只作用于当前项目。跨项目列出或清理记录时给 `ps` 或 `prune` 加 `--all`，跨项目批量停止时给 `stop --all` 或 `kill --all` 加 `--global`。

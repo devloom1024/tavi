@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -179,6 +180,14 @@ args = ["from-config"]
 		t.Fatalf("expected log line, got err=%v out=%q", err, logsOut)
 	}
 
+	// The short ID printed at startup also works from a different project.
+	other := t.TempDir()
+	deps.getwd = func() (string, error) { return other, nil }
+	if out, err := execCLI("run", "logs", started.ShortID); err != nil || !strings.Contains(out, "hello-managed from-config") {
+		t.Fatalf("cross-project logs failed: %v, out=%q", err, out)
+	}
+	deps.getwd = func() (string, error) { return root, nil }
+
 	// Stop via name.
 	stopOut, err := execCLI("run", "stop", "dev", "--json")
 	if err != nil {
@@ -333,5 +342,81 @@ command = "./` + filename + `"
 	var remaining []runproc.Instance
 	if err := json.Unmarshal([]byte(psAfter), &remaining); err != nil || len(remaining) != 0 {
 		t.Fatalf("expected 0 remaining instances after foreground kill, got %v, raw=%s", err, psAfter)
+	}
+}
+
+func writeRunTestState(t *testing.T, stateDir string, inst runproc.Instance) {
+	t.Helper()
+	dir := filepath.Join(stateDir, "instances", inst.ID)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(inst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunCrossProjectLogsAndHints(t *testing.T) {
+	stateDir, root, other := t.TempDir(), t.TempDir(), t.TempDir()
+	original := deps
+	t.Cleanup(func() { deps = original })
+	deps = baseTestDeps()
+	deps.getwd = func() (string, error) { return root, nil }
+	t.Setenv(runproc.EnvStateDir, stateDir)
+	execCLI := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		err := Execute(ctx, append([]string{"run"}, args...), strings.NewReader(""), &out, &out)
+		return out.String(), err
+	}
+
+	java := runproc.Instance{ID: "1234abcd00000001", Name: "api", Kind: runproc.KindJava, ProjectRoot: other, Status: runproc.StatusExited}
+	web := runproc.Instance{ID: "abcd123400000002", Name: "web", Kind: runproc.KindCmd, ProjectRoot: other, Status: runproc.StatusStopped}
+	for _, inst := range []runproc.Instance{java, web} {
+		inst.LogPath = filepath.Join(other, inst.Name+".log")
+		if err := os.WriteFile(inst.LogPath, []byte(inst.Name+" output\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		writeRunTestState(t, stateDir, inst)
+		for _, args := range [][]string{{"logs", inst.ID[:8], "-f"}, {"logs", inst.ID}, {"logs", inst.Name, "--all"}} {
+			out, err := execCLI(args...)
+			if err != nil || out != inst.Name+" output\n" {
+				t.Errorf("%v: %v, output %q", args, err, out)
+			}
+		}
+	}
+	if out, err := execCLI("ps", "--status", "all", "--json"); err != nil || strings.TrimSpace(out) != "[]" {
+		t.Errorf("ps leaked another project's instances: %q, %v", out, err)
+	}
+
+	for _, tc := range []struct{ command, flag string }{
+		{"logs", "--all"}, {"restart", "--all"}, {"stop", "--global"}, {"kill", "--global"},
+	} {
+		_, err := execCLI(tc.command, "api")
+		var coded *runproc.CodedError
+		if !errors.As(err, &coded) || coded.Code != runproc.ErrCodeNotFound || coded.ExitCode() != 1 ||
+			!strings.Contains(err.Error(), "tavi run "+tc.command+" "+java.ID) || !strings.Contains(err.Error(), tc.flag) {
+			t.Errorf("%s: expected cross-project hint, got %v", tc.command, err)
+		}
+	}
+	t.Setenv("TAVI_LANG", "zh-CN")
+	_, err := execCLI("logs", "api")
+	if err == nil || !strings.Contains(err.Error(), "当前项目中找不到实例") || !strings.Contains(err.Error(), filepath.Base(other)) {
+		t.Errorf("missing project hint: %v", err)
+	}
+	_, err = execCLI("logs", "missing")
+	if err == nil || err.Error() != `INSTANCE_NOT_FOUND: 找不到实例 "missing"` {
+		t.Errorf("unexpected missing instance diagnostic: %v", err)
+	}
+	java.ID, java.ProjectRoot = "fedcba9800000003", t.TempDir()
+	writeRunTestState(t, stateDir, java)
+	_, err = execCLI("logs", "api")
+	if err == nil || !strings.Contains(err.Error(), "2 个匹配项") || !strings.Contains(err.Error(), "tavi run ps --all --status all") {
+		t.Errorf("expected multiple project hint, got %v", err)
 	}
 }

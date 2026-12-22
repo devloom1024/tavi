@@ -595,3 +595,54 @@ func TestRunForegroundVisibleConcurrentAndKillable(t *testing.T) {
 		t.Fatalf("expected only background instance remaining, got err=%v list=%+v", err, remaining)
 	}
 }
+
+func TestResolveCrossProjectScope(t *testing.T) {
+	mgr := &Manager{StateDir: t.TempDir()}
+	local, remote := t.TempDir(), t.TempDir()
+	const localID = "abcd123400000001"
+	const remoteID = "abcd123400000002"
+	const apiID = "beef567800000003"
+	for _, inst := range []Instance{
+		{ID: localID, Name: "web", ProjectRoot: local, Status: StatusExited},
+		{ID: remoteID, Name: "web", ProjectRoot: remote, Status: StatusRunning, WorkerPID: os.Getpid()},
+		{ID: apiID, Name: "api", ProjectRoot: remote, Status: StatusBuilding, WorkerPID: os.Getpid()},
+	} {
+		if err := mgr.store().saveState(diskState{Instance: inst}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		query  string
+		global bool
+		want   string
+	}{
+		{remoteID, false, remoteID},
+		{"beef5678", false, apiID},
+		{"web", false, localID},
+		{"abcd", false, localID},
+		{"api", true, apiID},
+		{"beef", true, apiID},
+	} {
+		got, err := mgr.Resolve(tc.query, local, tc.global)
+		if err != nil || got.ID != tc.want {
+			t.Errorf("Resolve(%q, global=%t) = %q, %v, want %q", tc.query, tc.global, got.ID, err, tc.want)
+		}
+	}
+
+	for _, q := range []string{"api", "beef", "beef56780"} {
+		_, err := mgr.Resolve(q, local, false)
+		var coded *CodedError
+		if !errors.As(err, &coded) || coded.Code != ErrCodeNotFound || coded.ExitCode() != 1 ||
+			len(coded.Candidates) != 1 || coded.Candidates[0].ID != apiID {
+			t.Errorf("expected an out-of-project match for %q, got %v", q, err)
+		}
+	}
+
+	// A local short ID must not silently win a collision with another project.
+	_, err := mgr.Resolve("abcd1234", local, false)
+	var coded *CodedError
+	if !errors.As(err, &coded) || coded.Code != ErrCodeAmbiguous || coded.ExitCode() != 2 ||
+		!strings.Contains(err.Error(), localID) || !strings.Contains(err.Error(), remoteID) {
+		t.Fatalf("expected both full IDs in ambiguity error, got %v", err)
+	}
+}
