@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.2](https://github.com/devloom1024/tavi/compare/v0.7.1...v0.7.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **logging:** resume follow from consumed history offsets ([#20](https://github.com/devloom1024/tavi/issues/20)) ([201ff69](https://github.com/devloom1024/tavi/commit/201ff69a2cf08de5846484433105f5b23aeba7e4))
+
 ## [0.7.1](https://github.com/devloom1024/tavi/compare/v0.7.0...v0.7.1) (2026-12-22)
 
 
