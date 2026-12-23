@@ -47,21 +47,19 @@ type Query struct {
 }
 
 func Read(directory string, query Query) ([]Record, error) {
-	entries, err := os.ReadDir(directory)
+	return readRecords(directory, query, nil)
+}
+
+// readRecords optionally records the byte position reached in each file.
+// Follow must resume from this scan, even if writers append while emit runs.
+func readRecords(directory string, query Query, offsets map[string]int64) ([]Record, error) {
+	paths, err := logPaths(directory)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return []Record{}, nil
 		}
 		return nil, err
 	}
-	paths := make([]string, 0)
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.Contains(entry.Name(), ".jsonl") {
-			continue
-		}
-		paths = append(paths, filepath.Join(directory, entry.Name()))
-	}
-	sort.Strings(paths)
 	records := make([]Record, 0)
 	var problems []string
 	for _, path := range paths {
@@ -70,8 +68,8 @@ func Read(directory string, query Query) ([]Record, error) {
 			problems = append(problems, fmt.Sprintf("%s: %v", path, err))
 			continue
 		}
-		scanner := bufio.NewScanner(file)
-		scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		var offset int64
+		scanner := logScanner(file, &offset, offsets != nil)
 		line := 0
 		for scanner.Scan() {
 			line++
@@ -86,6 +84,9 @@ func Read(directory string, query Query) ([]Record, error) {
 		}
 		if err := scanner.Err(); err != nil {
 			problems = append(problems, fmt.Sprintf("%s: %v", path, err))
+		}
+		if offsets != nil {
+			offsets[path] = offset
 		}
 		_ = file.Close()
 	}
@@ -145,7 +146,8 @@ func Follow(ctx context.Context, directory string, query Query, emit func(Record
 	}
 	initialQuery := query
 	initialQuery.Limit = 100
-	initial, initialErr := Read(directory, initialQuery)
+	offsets := make(map[string]int64)
+	initial, initialErr := readRecords(directory, initialQuery, offsets)
 	for _, record := range initial {
 		if err := emit(record); err != nil {
 			return err
@@ -153,16 +155,6 @@ func Follow(ctx context.Context, directory string, query Query, emit func(Record
 	}
 	if initialErr != nil {
 		return initialErr
-	}
-	offsets := map[string]int64{}
-	paths, err := logPaths(directory)
-	if err != nil {
-		return err
-	}
-	for _, path := range paths {
-		if info, err := os.Stat(path); err == nil {
-			offsets[path] = info.Size()
-		}
 	}
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
@@ -176,7 +168,7 @@ func Follow(ctx context.Context, directory string, query Query, emit func(Record
 				return err
 			}
 			for _, path := range paths {
-				if err := readNew(path, &offsets, query, emit); err != nil {
+				if err := readNew(path, offsets, query, emit); err != nil {
 					return err
 				}
 			}
@@ -199,21 +191,39 @@ func logPaths(directory string) ([]string, error) {
 	return paths, nil
 }
 
-func readNew(path string, offsets *map[string]int64, query Query, emit func(Record) error) error {
+func logScanner(r io.Reader, offset *int64, follow bool) *bufio.Scanner {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	if follow {
+		scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+			advance, token, err := bufio.ScanLines(data, atEOF)
+			// A writer may still be completing the last JSON line. Retry it
+			// from its start on the next poll instead of skipping that prefix.
+			if atEOF && advance > 0 && data[advance-1] != '\n' && !json.Valid(token) {
+				return 0, nil, nil
+			}
+			// Count consumed bytes, including CRLF, rather than buffered reads.
+			*offset += int64(advance)
+			return advance, token, err
+		})
+	}
+	return scanner
+}
+
+func readNew(path string, offsets map[string]int64, query Query, emit func(Record) error) error {
 	file, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
-	offset := (*offsets)[path]
+	offset := offsets[path]
 	if info, err := file.Stat(); err == nil && info.Size() < offset {
 		offset = 0
 	}
 	if _, err := file.Seek(offset, io.SeekStart); err != nil {
 		return err
 	}
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	scanner := logScanner(file, &offset, true)
 	for scanner.Scan() {
 		var record Record
 		if err := json.Unmarshal(scanner.Bytes(), &record); err != nil {
@@ -225,9 +235,9 @@ func readNew(path string, offsets *map[string]int64, query Query, emit func(Reco
 			}
 		}
 	}
-	position, err := file.Seek(0, io.SeekCurrent)
-	if err == nil {
-		(*offsets)[path] = position
+	if err := scanner.Err(); err != nil {
+		return err
 	}
-	return err
+	offsets[path] = offset
+	return nil
 }

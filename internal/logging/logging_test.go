@@ -150,3 +150,80 @@ func TestFollowDoesNotRepeatInitialRecords(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestFollowWritesDuringInitialOutput(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "a.jsonl")
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if _, err := file.WriteString(`{"event":"initial"}` + "\r\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Writing synchronously from emit forces both writes to land between
+	// reading the history and starting the first poll, regardless of scheduling.
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	var events []string
+	err = Follow(ctx, dir, Query{}, func(r Record) error {
+		events = append(events, r.Event)
+		switch len(events) {
+		case 1:
+			if _, err := file.WriteString(`{"event":"appended"}` + "\n"); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(dir, "b.jsonl"), []byte(`{"event":"new-file"}`+"\n"), 0600)
+		case 3:
+			cancel()
+		}
+		return nil
+	})
+	if err != context.Canceled || strings.Join(events, ",") != "initial,appended,new-file" {
+		t.Fatalf("Follow returned %v, events = %q", err, events)
+	}
+}
+
+func TestFollowResumesIncompleteJSONLines(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "test.jsonl")
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	appendLog := func(data string) {
+		t.Helper()
+		if _, err := file.WriteString(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Filtered records still advance the cursor. Leave the next line unfinished.
+	appendLog(`{"event":"filtered","level":"info"}` + "\r\n" + `{"event":"first`)
+	query := Query{Level: "error"}
+	offsets := make(map[string]int64)
+	initial, err := readRecords(dir, query, offsets)
+	if err != nil || len(initial) != 0 {
+		t.Fatalf("initial read: records=%v, err=%v", initial, err)
+	}
+	var events []string
+	poll := func(want string) {
+		t.Helper()
+		err := readNew(path, offsets, query, func(r Record) error {
+			events = append(events, r.Event)
+			return nil
+		})
+		if err != nil || strings.Join(events, ",") != want {
+			t.Fatalf("poll: events=%q, want %q, err=%v", events, want, err)
+		}
+	}
+	appendLog(`","level":"error"}` + "\r\n" + `{"event":"second`)
+	poll("first")
+	poll("first")
+	appendLog(`","level":"error"}` + "\n")
+	poll("first,second")
+	poll("first,second")
+}
